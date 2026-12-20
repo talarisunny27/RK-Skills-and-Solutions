@@ -19,6 +19,7 @@ const isStudentRoute = createRouteMatcher([
     '/dashboard(.*)',
     '/assessments(.*)',
     '/results(.*)',
+    '/programs(.*)',
 ]);
 
 export default clerkMiddleware(async (auth, req) => {

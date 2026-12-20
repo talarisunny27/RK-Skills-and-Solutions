@@ -6,6 +6,8 @@ import com.rk.dashboard.model.SubmitAttemptRequest;
 import com.rk.dashboard.model.SubmitAttemptResponse;
 import com.rk.dashboard.repository.ExamRepository;
 import com.rk.dashboard.repository.UserRepository;
+import com.rk.dashboard.service.ProgramException;
+import com.rk.dashboard.service.ProgramService;
 import com.rk.dashboard.service.QuestionParserService;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
@@ -21,11 +23,14 @@ public class ExamController {
     private final ExamRepository examRepository;
     private final QuestionParserService parserService;
     private final UserRepository userRepository;
+    private final ProgramService programService;
 
-    public ExamController(ExamRepository examRepository, QuestionParserService parserService, UserRepository userRepository) {
+    public ExamController(ExamRepository examRepository, QuestionParserService parserService,
+                          UserRepository userRepository, ProgramService programService) {
         this.examRepository = examRepository;
         this.parserService = parserService;
         this.userRepository = userRepository;
+        this.programService = programService;
     }
 
     /**
@@ -64,12 +69,37 @@ public class ExamController {
 
     /**
      * Students fetch questions (no correctAnswer).
-     * GET /api/v1/exam/{assessmentId}/questions
+     * Program exams require a registration in that program; other exams keep the college check.
+     * GET /api/v1/exam/{assessmentId}/questions?college=&userId=
      */
     @GetMapping("/{assessmentId}/questions")
-    public ResponseEntity<?> getQuestions(@PathVariable int assessmentId, @RequestParam(defaultValue = "ALL") String college) {
+    public ResponseEntity<?> getQuestions(@PathVariable int assessmentId,
+                                          @RequestParam(defaultValue = "ALL") String college,
+                                          @RequestParam(required = false) String userId) {
         try {
-            return ResponseEntity.ok(examRepository.getQuestionsForExam(assessmentId, college));
+            programService.checkExamAccess(assessmentId, userId, college);
+            return ResponseEntity.ok(examRepository.getQuestionsForExam(assessmentId));
+        } catch (ProgramException e) {
+            return ResponseEntity.status(e.getStatus()).body(Map.of("error", e.getMessage()));
+        } catch (SecurityException e) {
+            return ResponseEntity.status(403).body(Map.of("error", e.getMessage()));
+        }
+    }
+
+    /**
+     * Basic exam info for the exam page, with the same access check as the questions.
+     * GET /api/v1/exam/{assessmentId}/info?userId=&college=
+     */
+    @GetMapping("/{assessmentId}/info")
+    public ResponseEntity<?> getExamInfo(@PathVariable int assessmentId,
+                                         @RequestParam(required = false) String userId,
+                                         @RequestParam(defaultValue = "ALL") String college) {
+        try {
+            return programService.checkExamAccess(assessmentId, userId, college)
+                    .<ResponseEntity<?>>map(ResponseEntity::ok)
+                    .orElseGet(() -> ResponseEntity.status(404).body(Map.of("error", "Exam not found.")));
+        } catch (ProgramException e) {
+            return ResponseEntity.status(e.getStatus()).body(Map.of("error", e.getMessage()));
         } catch (SecurityException e) {
             return ResponseEntity.status(403).body(Map.of("error", e.getMessage()));
         }
@@ -83,6 +113,11 @@ public class ExamController {
     public ResponseEntity<?> submitExam(
             @PathVariable int assessmentId,
             @RequestBody SubmitAttemptRequest req) {
+        try {
+            programService.assertCanSubmit(assessmentId, req.userId());
+        } catch (ProgramException e) {
+            return ResponseEntity.status(e.getStatus()).body(Map.of("error", e.getMessage()));
+        }
         try {
             SubmitAttemptResponse result = examRepository.scoreAndSaveAttempt(assessmentId, req);
             return ResponseEntity.ok(result);

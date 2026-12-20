@@ -7,6 +7,7 @@ frontend:
         - env | grep -e '^NEXT_PUBLIC_' >> .env.production
         - env | grep -e '^CLERK_SECRET_KEY=' >> .env.production
         - env | grep -e '^RESEND_API_KEY=' >> .env.production
+        - env | grep -e '^BACKEND_INTERNAL_KEY=' >> .env.production
     build:
       commands:
         - npm run build

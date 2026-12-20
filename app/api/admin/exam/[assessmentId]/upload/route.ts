@@ -10,8 +10,18 @@ export async function POST(
 ) {
     try {
         const { assessmentId } = await params;
-        const { userId } = await auth();
+        const { userId, sessionClaims } = await auth();
         if (!userId) return new NextResponse("Unauthorized", { status: 401 });
+
+        // Only admins may replace a question paper (and its answer key).
+        const role = (sessionClaims?.metadata as any)?.role || (sessionClaims as any)?.publicMetadata?.role;
+        const devBypass = !role && process.env.NODE_ENV === "development";
+        if (role !== "admin" && !devBypass) {
+            return NextResponse.json({ error: "Unauthorized: Admin access required" }, { status: 403 });
+        }
+        if (!/^\d+$/.test(assessmentId)) {
+            return NextResponse.json({ error: "Invalid assessment id" }, { status: 400 });
+        }
 
         const formData = await req.formData();
         const backendResponse = await fetch(backendUrl(`/api/v1/exam/${assessmentId}/upload`), {

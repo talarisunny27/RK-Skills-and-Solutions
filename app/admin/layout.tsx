@@ -7,6 +7,7 @@ import {
     ClipboardList,
     Users,
     FilePlus,
+    FolderLock,
     LogOut,
     Menu,
     X,
@@ -18,6 +19,7 @@ const adminNavItems = [
     { label: "Overview", icon: LayoutDashboard, href: "/admin" },
     { label: "Questions", icon: ClipboardList, href: "/admin/questions" },
     { label: "Assessments", icon: FilePlus, href: "/admin/assessments" },
+    { label: "Programs", icon: FolderLock, href: "/admin/programs" },
     { label: "Students", icon: Users, href: "/admin/students" },
 ];
 

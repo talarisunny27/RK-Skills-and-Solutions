@@ -26,6 +26,16 @@ public class AssessmentRepository {
 
     // ── Student view: status computed per user ────────────────────────────
     public List<AssessmentDTO> getAssessmentsForUser(String userId, String college) {
+        return getAssessmentsForUserWhere(userId,
+                ASSESSMENTS.COLLEGE.eq("ALL").or(ASSESSMENTS.COLLEGE.eq(college)));
+    }
+
+    // ── Student view of one exam program: only assessments whose college is exactly the program code
+    public List<AssessmentDTO> getAssessmentsForUserInCollege(String userId, String college) {
+        return getAssessmentsForUserWhere(userId, ASSESSMENTS.COLLEGE.eq(college));
+    }
+
+    private List<AssessmentDTO> getAssessmentsForUserWhere(String userId, org.jooq.Condition condition) {
         return dsl.select(
                 ASSESSMENTS.ID,
                 ASSESSMENTS.TITLE,
@@ -47,7 +57,7 @@ public class AssessmentRepository {
             .leftJoin(USER_ATTEMPTS)
                 .on(ASSESSMENTS.ID.eq(USER_ATTEMPTS.ASSESSMENT_ID)
                     .and(USER_ATTEMPTS.USER_ID.eq(userId)))
-            .where(ASSESSMENTS.COLLEGE.eq("ALL").or(ASSESSMENTS.COLLEGE.eq(college)))
+            .where(condition)
             .orderBy(ASSESSMENTS.DATE.asc())
             .fetchInto(AssessmentDTO.class);
     }

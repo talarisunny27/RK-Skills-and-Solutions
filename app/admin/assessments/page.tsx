@@ -21,6 +21,7 @@ import {
     getSubmodulesForModule,
     normalizeAssessmentModule,
 } from "@/app/lib/assessment-modules";
+import type { ProgramAdmin } from "@/app/lib/programs";
 
 const colleges: CollegeLevel[] = ["KMIT", "CBIT", "MGIT", "ALL"];
 const assessmentTypes = ["ASSESSMENT", "PRACTICE"];
@@ -29,6 +30,7 @@ const defaultSubmodule = getSubmodulesForModule(DEFAULT_ASSESSMENT_MODULE)[0];
 export default function AdminAssessments() {
     const [assessments, setAssessments] = useState<Assessment[]>([]);
     const [dynamicColleges, setDynamicColleges] = useState<string[]>([]);
+    const [programs, setPrograms] = useState<ProgramAdmin[]>([]);
     const [loading, setLoading] = useState(true);
     const [isModalOpen, setIsModalOpen] = useState(false);
     const [saving, setSaving] = useState(false);
@@ -63,11 +65,21 @@ export default function AdminAssessments() {
 
     useEffect(() => {
         fetchAssessments();
+        // Both fetches merge into the list, so whichever resolves last doesn't wipe the other.
         fetch("/api/colleges")
             .then(res => res.json())
             .then(data => {
-                const unique = Array.from(new Set([...colleges, ...(Array.isArray(data) ? data : [])]));
-                setDynamicColleges(unique);
+                const incoming: string[] = [...colleges, ...(Array.isArray(data) ? data : [])];
+                setDynamicColleges(prev => Array.from(new Set([...prev, ...incoming])));
+            })
+            .catch(console.error);
+        // Exam program codes (e.g. ITCA) are valid Target Colleges: those exams show only inside the program folder.
+        fetch("/api/admin/programs")
+            .then(res => (res.ok ? res.json() : []))
+            .then(data => {
+                const list: ProgramAdmin[] = Array.isArray(data) ? data : [];
+                setPrograms(list);
+                setDynamicColleges(prev => Array.from(new Set([...prev, ...list.map(p => p.code)])));
             })
             .catch(console.error);
     }, []);
@@ -325,9 +337,26 @@ export default function AdminAssessments() {
                                                 placeholder="Select or type a new college..."
                                             />
                                             <datalist id="dynamic-colleges">
-                                                {dynamicColleges.map(c => <option key={c} value={c}>{c}</option>)}
+                                                {dynamicColleges.map(c => {
+                                                    const program = programs.find(p => p.code === c);
+                                                    return <option key={c} value={c}>{program ? `${program.name} (exam program)` : c}</option>;
+                                                })}
                                             </datalist>
                                         </div>
+                                        {(() => {
+                                            const typed = formData.college || "";
+                                            const program = programs.find(p => p.code === typed.trim().toUpperCase());
+                                            if (!program) return null;
+                                            return program.code === typed ? (
+                                                <p className="text-xs text-indigo-600">
+                                                    Exam program: only students registered for {program.name} will see this exam.
+                                                </p>
+                                            ) : (
+                                                <p className="text-xs text-amber-600">
+                                                    To target the {program.name} program, enter its code exactly: {program.code}
+                                                </p>
+                                            );
+                                        })()}
                                     </div>
 
                                     <div className="space-y-1.5">

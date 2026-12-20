@@ -8,4 +8,11 @@ node_modules/
 out
 node_modules
 .env*.local
+.env
+.env.production
+
+# build output
+backend/target/
+*.tsbuildinfo
+.npm/
 

@@ -12,12 +12,14 @@ import {
     GraduationCap,
     Menu,
     Trophy,
+    FolderLock,
 } from "lucide-react";
 import Link from "next/link";
 
 const navItems = [
     { label: "Dashboard", icon: LayoutDashboard, href: "/dashboard" },
     { label: "Assessments", icon: ClipboardList, href: "/assessments" },
+    { label: "Exam Programs", icon: FolderLock, href: "/programs", matchSubPaths: true },
     { label: "Results", icon: BarChart2, href: "/results" },
     { label: "Leaderboard", icon: Trophy, href: "/leaderboard" },
 ];
@@ -60,13 +62,13 @@ export default function PortalShell({ children }: { children: React.ReactNode })
 
             {/* Nav Links */}
             <nav className="flex flex-col gap-1 px-3 py-4 flex-1">
-                {navItems.map(({ label, icon: Icon, href }) => (
+                {navItems.map(({ label, icon: Icon, href, matchSubPaths }) => (
                     <Link
                         key={label}
                         href={href}
                         onClick={() => setSidebarOpen(false)}
                         className={`flex items-center gap-3 px-4 py-2.5 rounded-xl text-sm font-medium transition-all
-              ${pathname === href
+              ${pathname === href || (matchSubPaths && pathname?.startsWith(`${href}/`))
                                 ? "bg-indigo-50 text-indigo-600"
                                 : "text-gray-600 hover:bg-gray-50 hover:text-gray-900"
                             }`}
@@ -115,7 +117,7 @@ export default function PortalShell({ children }: { children: React.ReactNode })
                 {/* Top Navbar */}
                 <header className="bg-white border-b border-gray-100 shadow-sm px-4 sm:px-8 py-4 flex items-center justify-between gap-4">
                     <div className="flex items-center gap-4">
-                        <button className="md:hidden text-gray-600" onClick={() => setSidebarOpen(true)}>
+                        <button className="md:hidden text-gray-600" onClick={() => setSidebarOpen(true)} aria-label="Open menu">
                             <Menu className="w-6 h-6" />
                         </button>
                         <Link href="/" className="flex items-center gap-2 group">

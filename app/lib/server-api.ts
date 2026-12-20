@@ -10,6 +10,16 @@ export function backendUrl(path: string): string {
     return `${normalizedBaseUrl}${path.startsWith("/") ? path : `/${path}`}`;
 }
 
+/**
+ * Headers for backend endpoints that require the shared server-to-server secret
+ * (currently /api/v1/programs/**). BACKEND_INTERNAL_KEY is server-only: never expose it as NEXT_PUBLIC_.
+ */
+export function internalHeaders(extra: Record<string, string> = {}): Record<string, string> {
+    const key = process.env.BACKEND_INTERNAL_KEY;
+    if (!key) console.error("BACKEND_INTERNAL_KEY is not set; program endpoints will be rejected by the backend");
+    return { ...extra, ...(key ? { "X-Internal-Key": key } : {}) };
+}
+
 export async function readResponsePreview(response: Response): Promise<string> {
     const body = await response.text().catch(() => "");
     return body.length > 1200 ? `${body.slice(0, 1200)}...` : body;

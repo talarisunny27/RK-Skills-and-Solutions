@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useCallback, useRef } from "react";
+import { useState, useEffect, useLayoutEffect, useCallback, useRef } from "react";
 import { useParams, useRouter } from "next/navigation";
 import { ExamQuestion, ExamSubmitResponse } from "@/app/lib/types";
 import { useUser } from "@clerk/nextjs";
@@ -54,6 +54,8 @@ export default function ExamPage() {
     const [confirmSubmit, setConfirmSubmit] = useState(false);
     const [result, setResult] = useState<ExamSubmitResponse | null>(null);
     const [durationMinutes, setDurationMinutes] = useState(60);
+    // Program exams send students back to their program folder instead of the general list.
+    const [backHref, setBackHref] = useState("/assessments");
 
     const [proctorError, setProctorError] = useState<string | null>(null);
     const [starting, setStarting] = useState(false);
@@ -65,6 +67,13 @@ export default function ExamPage() {
     const [sessionEnded, setSessionEnded] = useState(false);
 
     const timerRef = useRef<NodeJS.Timeout | null>(null);
+    // Long-lived callbacks (timer, phone detection) must submit the CURRENT answers, not the ones
+    // captured when the exam started, so they go through these refs instead of closing over state.
+    const answersRef = useRef<Record<number, string>>({});
+    const handleSubmitRef = useRef<(auto?: boolean) => void>(() => {});
+    const submittingRef = useRef(false);        // only one submission at a time (timer, phone and fullscreen can race)
+    const examDeadlineRef = useRef<number | null>(null); // wall-clock end of the exam, survives re-renders
+    const timeUpSubmittedRef = useRef(false);   // time-up auto-submit fires once, never in a retry loop
     const streamRef = useRef<MediaStream | null>(null);
     const videoRef = useRef<HTMLVideoElement | null>(null);
     const violationTimeoutRef = useRef<NodeJS.Timeout | null>(null);
@@ -219,7 +228,7 @@ export default function ExamPage() {
     useEffect(() => {
         if (phase !== "exam" || fullscreenExitCountdown === null) return;
         if (fullscreenExitCountdown <= 0) {
-            handleSubmit(true);
+            handleSubmitRef.current(true);
             return;
         }
         const t = setTimeout(() => {
@@ -356,7 +365,7 @@ export default function ExamPage() {
                     if (phoneStreak >= STREAK_THRESHOLD) {
                         submitted = true;
                         registerViolation("Mobile phone detected in camera frame. Auto-submitting exam.");
-                        handleSubmit(true);
+                        handleSubmitRef.current(true);
                     }
                 } else {
                     phoneStreak = 0;
@@ -374,33 +383,53 @@ export default function ExamPage() {
     // Fetch questions
     useEffect(() => {
         fetch(`/api/exam/${assessmentId}/questions`)
-            .then(r => r.json())
-            .then(data => {
+            .then(async r => {
+                const data = await r.json().catch(() => null);
+                if (!r.ok) {
+                    setError(data?.error || "Failed to load questions.");
+                    setLoading(false);
+                    return;
+                }
                 setQuestions(Array.isArray(data) ? data : []);
                 setLoading(false);
             })
             .catch(() => { setError("Failed to load questions."); setLoading(false); });
 
         // Fetch assessment duration
-        fetch("/api/assessments")
-            .then(r => r.json())
-            .then((data: any[]) => {
-                const a = data.find((x: any) => String(x.id) === assessmentId);
-                if (a?.duration) setDurationMinutes(a.duration);
+        fetch(`/api/exam/${assessmentId}/info`)
+            .then(r => (r.ok ? r.json() : null))
+            .then((data: any) => {
+                if (typeof data?.duration === "number" && data.duration > 0) setDurationMinutes(data.duration);
+                if (typeof data?.programCode === "string" && data.programCode) {
+                    setBackHref(`/programs/${encodeURIComponent(data.programCode)}`);
+                }
             }).catch(() => {});
     }, [assessmentId]);
 
-    // Start timer when exam begins
+    // Exam timer. Counts down to a fixed wall-clock deadline (set once when the exam starts), so a
+    // throttled background tab or a failed submit cannot stretch or reset the exam time. When time is up
+    // it submits once, with the latest answers, outside any state updater (updaters must stay pure).
     useEffect(() => {
         if (phase !== "exam") return;
-        setTimeLeft(durationMinutes * 60);
-        timerRef.current = setInterval(() => {
-            setTimeLeft(t => {
-                if (t <= 1) { clearInterval(timerRef.current!); handleSubmit(true); return 0; }
-                return t - 1;
-            });
-        }, 1000);
+        if (examDeadlineRef.current === null) {
+            examDeadlineRef.current = Date.now() + durationMinutes * 60 * 1000;
+        }
+        const deadline = examDeadlineRef.current;
+        const tick = () => {
+            const remaining = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+            setTimeLeft(remaining);
+            if (remaining === 0) {
+                clearInterval(timerRef.current!);
+                if (!timeUpSubmittedRef.current) {
+                    timeUpSubmittedRef.current = true;
+                    handleSubmitRef.current(true);
+                }
+            }
+        };
+        tick();
+        timerRef.current = setInterval(tick, 1000);
         return () => clearInterval(timerRef.current!);
+        // durationMinutes is read only when the deadline is first set.
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [phase]);
 
@@ -475,6 +504,8 @@ export default function ExamPage() {
 
     const handleSubmit = useCallback(async (auto = false) => {
         if (!auto && !confirmSubmit) { setConfirmSubmit(true); return; }
+        if (submittingRef.current) return;
+        submittingRef.current = true;
         clearInterval(timerRef.current!);
         stopProctoring();
         endSessionLock();
@@ -484,7 +515,7 @@ export default function ExamPage() {
             const res = await fetch(`/api/exam/${assessmentId}/submit`, {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ answers }),
+                body: JSON.stringify({ answers: answersRef.current }),
             });
             if (!res.ok) {
                 const errData = await res.json().catch(() => ({}));
@@ -494,10 +525,19 @@ export default function ExamPage() {
             setResult(data);
             setPhase("results");
         } catch (err: any) {
+            submittingRef.current = false;
             setError(err.message || "Submission failed. Please try again.");
             setPhase("exam");
         }
-    }, [answers, assessmentId, confirmSubmit, stopProctoring, endSessionLock]);
+    }, [assessmentId, confirmSubmit, stopProctoring, endSessionLock]);
+
+    // Keep the refs pointing at the latest answers / submit function before any timer can fire.
+    useLayoutEffect(() => {
+        answersRef.current = answers;
+    }, [answers]);
+    useLayoutEffect(() => {
+        handleSubmitRef.current = handleSubmit;
+    }, [handleSubmit]);
 
     const statusColor: Record<QuestionStatus, string> = {
         "not-visited": "bg-gray-100 text-gray-500 border border-gray-200",
@@ -521,7 +561,7 @@ export default function ExamPage() {
             <div className="text-center space-y-4">
                 <AlertCircle className="w-12 h-12 text-rose-500 mx-auto" />
                 <p className="text-gray-700 font-bold">{error}</p>
-                <button onClick={() => router.push("/assessments")} className="px-6 py-2 bg-indigo-600 text-white rounded-xl font-bold">Back to Assessments</button>
+                <button onClick={() => router.push(backHref)} className="px-6 py-2 bg-indigo-600 text-white rounded-xl font-bold">Back</button>
             </div>
         </div>
     );
@@ -532,7 +572,7 @@ export default function ExamPage() {
                 <ListChecks className="w-16 h-16 text-gray-300 mx-auto" />
                 <h2 className="text-xl font-bold text-gray-800">No Questions Yet</h2>
                 <p className="text-gray-500 text-sm">The admin hasn&apos;t uploaded a question paper for this assessment yet. Please check back later.</p>
-                <button onClick={() => router.push("/assessments")} className="px-6 py-2 bg-indigo-600 text-white rounded-xl font-bold">Back</button>
+                <button onClick={() => router.push(backHref)} className="px-6 py-2 bg-indigo-600 text-white rounded-xl font-bold">Back</button>
             </div>
         </div>
     );
@@ -573,7 +613,7 @@ export default function ExamPage() {
                     </div>
                 )}
                 <div className="flex gap-3 pt-2">
-                    <button onClick={() => router.push("/assessments")} className="flex-1 py-3 border border-gray-200 rounded-xl font-bold text-gray-600 hover:bg-gray-50 transition-all">Cancel</button>
+                    <button onClick={() => router.push(backHref)} className="flex-1 py-3 border border-gray-200 rounded-xl font-bold text-gray-600 hover:bg-gray-50 transition-all">Cancel</button>
                     <button
                         onClick={startExam}
                         disabled={starting}
@@ -614,7 +654,7 @@ export default function ExamPage() {
                     </div>
 
                     <div className="flex gap-4 mt-8">
-                        <button onClick={() => router.push("/assessments")} className="flex-1 py-4 border-2 border-gray-200 rounded-2xl font-bold text-gray-600 hover:bg-gray-50 hover:border-gray-300 transition-all">Back to Dashboard</button>
+                        <button onClick={() => router.push(backHref)} className="flex-1 py-4 border-2 border-gray-200 rounded-2xl font-bold text-gray-600 hover:bg-gray-50 hover:border-gray-300 transition-all">Back to Dashboard</button>
                     </div>
                 </div>
 
@@ -748,7 +788,7 @@ export default function ExamPage() {
                             if (window.confirm("Leaving now will end your exam session without submitting. Continue?")) {
                                 stopProctoring();
                                 endSessionLock();
-                                router.push("/assessments");
+                                router.push(backHref);
                             }
                         }}
                         className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-gray-200 text-xs font-bold text-gray-600 hover:bg-gray-50 transition-all"
@@ -963,7 +1003,7 @@ export default function ExamPage() {
                                 This exam was started in another browser tab or device, so this session has been closed.
                             </p>
                         </div>
-                        <button onClick={() => router.push("/assessments")} className="w-full py-3 bg-indigo-600 text-white rounded-xl font-black hover:bg-indigo-700 transition-all">
+                        <button onClick={() => router.push(backHref)} className="w-full py-3 bg-indigo-600 text-white rounded-xl font-black hover:bg-indigo-700 transition-all">
                             Back to Assessments
                         </button>
                     </div>

@@ -12,7 +12,9 @@ import org.springframework.transaction.annotation.Transactional;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
+import static com.rk.dashboard.jooq.tables.Assessments.ASSESSMENTS;
 import static com.rk.dashboard.jooq.tables.Questions.QUESTIONS;
 import static com.rk.dashboard.jooq.tables.UserAttempts.USER_ATTEMPTS;
 
@@ -27,17 +29,32 @@ public class ExamRepository {
         this.userRepository = userRepository;
     }
 
-    /** Returns questions for the exam without correctAnswer. */
-    public List<QuestionDTO> getQuestionsForExam(int assessmentId, String college) {
-        String examCollege = dsl.select(com.rk.dashboard.jooq.tables.Assessments.ASSESSMENTS.COLLEGE)
-                                .from(com.rk.dashboard.jooq.tables.Assessments.ASSESSMENTS)
-                                .where(com.rk.dashboard.jooq.tables.Assessments.ASSESSMENTS.ID.eq(assessmentId))
-                                .fetchOneInto(String.class);
+    /** Basic facts about an assessment needed for access checks and the exam page. */
+    public record ExamBasics(int id, String title, int duration, String college) {}
 
+    public Optional<ExamBasics> findExamBasics(int assessmentId) {
+        return dsl.select(ASSESSMENTS.ID, ASSESSMENTS.TITLE, ASSESSMENTS.DURATION, ASSESSMENTS.COLLEGE)
+                  .from(ASSESSMENTS)
+                  .where(ASSESSMENTS.ID.eq(assessmentId))
+                  .fetchOptional(r -> new ExamBasics(
+                          r.get(ASSESSMENTS.ID),
+                          r.get(ASSESSMENTS.TITLE),
+                          r.get(ASSESSMENTS.DURATION) == null ? 0 : r.get(ASSESSMENTS.DURATION),
+                          r.get(ASSESSMENTS.COLLEGE)));
+    }
+
+    /**
+     * College check for non-program exams: exams targeted at a specific college are only
+     * available to that college's students ("ALL" or no college = everyone).
+     */
+    public static void checkCollegeAccess(String examCollege, String college) {
         if (examCollege != null && !examCollege.equals("ALL") && !examCollege.equalsIgnoreCase(college)) {
             throw new SecurityException("You do not have permission to access tests assigned to " + examCollege);
         }
+    }
 
+    /** Returns questions for the exam without correctAnswer. Access must be checked by the caller. */
+    public List<QuestionDTO> getQuestionsForExam(int assessmentId) {
         return dsl.select(
                 QUESTIONS.ID,
                 QUESTIONS.ASSESSMENT_ID,

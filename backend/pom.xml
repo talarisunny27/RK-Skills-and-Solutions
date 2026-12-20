@@ -85,6 +85,13 @@
                                             <key>unsupportedStatements</key>
                                             <value>ignore</value>
                                         </property>
+                                        <!-- Quote identifiers in the H2 simulation so column names that are
+                                             H2 keywords (e.g. program_students.year) parse. Runtime SQL is
+                                             unaffected: names are rendered lower-case/unquoted (BackendApplication). -->
+                                        <property>
+                                            <key>defaultNameCase</key>
+                                            <value>lower</value>
+                                        </property>
                                     </properties>
                                 </database>
                                 <target>

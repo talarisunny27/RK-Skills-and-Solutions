@@ -1,6 +1,9 @@
 import { NextResponse } from "next/server";
 import { auth } from "@clerk/nextjs/server";
-import { backendUrl, getBackendErrorMessage } from "@/app/lib/server-api";
+import { backendUrl, readResponsePreview } from "@/app/lib/server-api";
+
+const ID_PATTERN = /^\d+$/;
+const GENERIC_ERROR = "Failed to load questions. Please try again.";
 
 export async function GET(
     _req: Request,
@@ -8,20 +11,40 @@ export async function GET(
 ) {
     try {
         const { assessmentId } = await params;
+        if (!ID_PATTERN.test(assessmentId)) {
+            return NextResponse.json({ error: "Invalid assessment id." }, { status: 400 });
+        }
+
         const { userId, sessionClaims } = await auth();
-        if (!userId) return new NextResponse("Unauthorized", { status: 401 });
+        if (!userId) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
         const college = (sessionClaims?.metadata as any)?.college || (sessionClaims as any)?.publicMetadata?.college || "ALL";
 
         const response = await fetch(
-            backendUrl(`/api/v1/exam/${assessmentId}/questions?college=${encodeURIComponent(college)}`),
+            backendUrl(
+                `/api/v1/exam/${encodeURIComponent(assessmentId)}/questions` +
+                `?college=${encodeURIComponent(college)}&userId=${encodeURIComponent(userId)}`
+            ),
             { cache: "no-store" }
         );
 
-        if (!response.ok) throw new Error(`Backend returned ${response.status}`);
-        return NextResponse.json(await response.json());
-    } catch (error: any) {
-        const message = getBackendErrorMessage(error, error?.message || "Internal Server Error");
-        return NextResponse.json({ error: message }, { status: 500 });
+        if (response.ok) return NextResponse.json(await response.json());
+
+        // Pass 4xx (e.g. 403 "You need to register for ... before taking this exam.") through to the client.
+        if (response.status < 500) {
+            const text = await response.text().catch(() => "");
+            let message = response.status === 404 ? "Exam not found." : "You don't have access to this exam.";
+            try {
+                const parsed = JSON.parse(text);
+                if (typeof parsed?.error === "string" && parsed.error) message = parsed.error;
+            } catch { /* non-JSON body */ }
+            return NextResponse.json({ error: message }, { status: response.status });
+        }
+
+        console.error(`[api/exam/questions] backend returned ${response.status}:`, await readResponsePreview(response));
+        return NextResponse.json({ error: GENERIC_ERROR }, { status: 502 });
+    } catch (error) {
+        console.error("[api/exam/questions] request failed:", error);
+        return NextResponse.json({ error: GENERIC_ERROR }, { status: 502 });
     }
 }
