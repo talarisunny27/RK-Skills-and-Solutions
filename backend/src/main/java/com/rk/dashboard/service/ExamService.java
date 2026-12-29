@@ -4,11 +4,15 @@ import com.rk.dashboard.model.ExamSettingsDTO;
 import com.rk.dashboard.model.MyExamResultDTO;
 import com.rk.dashboard.model.QuestionKey;
 import com.rk.dashboard.model.QuestionRow;
+import com.rk.dashboard.model.RankAnalysisDTO;
+import com.rk.dashboard.model.SectionResultDTO;
 import com.rk.dashboard.model.SubmitAttemptRequest;
 import com.rk.dashboard.model.SubmitAttemptResponse;
 import com.rk.dashboard.repository.ExamRepository;
 import com.rk.dashboard.repository.ExamRepository.AttemptRecord;
 import com.rk.dashboard.repository.ExamRepository.ExamBasics;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -18,6 +22,8 @@ import java.util.Map;
 /** Exam settings, submitting an attempt (with stored answers) and the student's own result. */
 @Service
 public class ExamService {
+
+    private static final Logger log = LoggerFactory.getLogger(ExamService.class);
 
     static final String EXAM_NOT_FOUND = "Exam not found.";
     static final String NOT_SUBMITTED = "You haven't submitted this exam yet.";
@@ -55,7 +61,8 @@ public class ExamService {
 
     /**
      * Gates (program exams: registration and one attempt), scores, saves the attempt and one attempt_answers row
-     * per question in one transaction. The response shows the answer key / solutions only if showSolutions.
+     * per question in one transaction. The response shows the answer key / solutions only if showSolutions;
+     * the rank analysis (no answers) is always included, or null if it couldn't be computed.
      */
     @Transactional
     public SubmitAttemptResponse submit(int assessmentId, SubmitAttemptRequest req) {
@@ -76,7 +83,9 @@ public class ExamService {
         examRepository.insertAttemptAnswers(attempt.id(), answers);
 
         boolean show = showSolutions(assessmentId, programExam);
-        return response(graded, attempt.id(), attempt.attemptDate(), show);
+        RankAnalysisDTO rank = rankAnalysis(assessmentId, userId, programExam, questions, graded.score(),
+                graded.sections(), answersAvailable(questions, answers));
+        return response(graded, attempt.id(), attempt.attemptDate(), show, rank);
     }
 
     // ══ My result ═════════════════════════════════════════════════════════
@@ -99,11 +108,30 @@ public class ExamService {
                 : ExamResults.ungraded(questions, attempt.rightAnswers(), attempt.wrongAnswers());
         int score = available ? graded.score() : attempt.score();
         boolean show = showSolutions(assessmentId, programExam);
+        RankAnalysisDTO rank = rankAnalysis(assessmentId, userId, programExam, questions, score, graded.sections(),
+                available);
         return new MyExamResultDTO(score, graded.right(), graded.wrong(), graded.total(),
                 ExamResults.percentageText(graded.right(), graded.total()),
                 ExamResults.visibleResults(graded.results(), show), attempt.id(), attempt.attemptDate(),
                 graded.unanswered(), show, graded.sections(),
-                examRepository.getQuestionsForExam(assessmentId), available);
+                examRepository.getQuestionsForExam(assessmentId), available, rank);
+    }
+
+    // ══ Rank analysis ═════════════════════════════════════════════════════
+
+    /**
+     * Live rank of the reported attempt among one attempt per student (program exams: first, others: latest);
+     * the reporting student's own entry is the reported attempt. Never throws: on failure logs and returns null.
+     */
+    RankAnalysisDTO rankAnalysis(int assessmentId, String userId, boolean programExam, List<QuestionKey> questions,
+                                 int yourScore, List<SectionResultDTO> yourSections, boolean yourAnswersAvailable) {
+        try {
+            return RankAnalysis.compute(questions, yourScore, yourSections, yourAnswersAvailable,
+                    examRepository.findRankPool(assessmentId, userId, programExam));
+        } catch (RuntimeException e) {
+            log.warn("Rank analysis failed for assessment {}", assessmentId, e);
+            return null;
+        }
     }
 
     /** Stored answers are usable if at least one row refers to a current question of the exam. */
@@ -112,10 +140,11 @@ public class ExamService {
         return questions.stream().anyMatch(q -> stored.containsKey(q.id()));
     }
 
-    static SubmitAttemptResponse response(ExamResults.Graded g, int attemptId, String submittedAt, boolean show) {
+    static SubmitAttemptResponse response(ExamResults.Graded g, int attemptId, String submittedAt, boolean show,
+                                          RankAnalysisDTO rankAnalysis) {
         return new SubmitAttemptResponse(g.score(), g.right(), g.wrong(), g.total(),
                 ExamResults.percentageText(g.right(), g.total()), ExamResults.visibleResults(g.results(), show),
-                attemptId, submittedAt, g.unanswered(), show, g.sections());
+                attemptId, submittedAt, g.unanswered(), show, g.sections(), rankAnalysis);
     }
 
     private boolean showSolutions(int assessmentId, boolean programExam) {

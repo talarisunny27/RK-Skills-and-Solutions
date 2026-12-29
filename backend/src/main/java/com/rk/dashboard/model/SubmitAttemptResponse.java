@@ -2,7 +2,7 @@ package com.rk.dashboard.model;
 
 import java.util.List;
 
-/** Result of a submitted attempt (also the base of GET my-result). */
+/** Result of a submitted attempt (also the base of GET my-result). rankAnalysis is null if it couldn't be computed. */
 public record SubmitAttemptResponse(
     int score,
     int rightAnswers,
@@ -14,5 +14,6 @@ public record SubmitAttemptResponse(
     String submittedAt,
     int unanswered,
     boolean showSolutions,
-    List<SectionResultDTO> sections
+    List<SectionResultDTO> sections,
+    RankAnalysisDTO rankAnalysis
 ) {}

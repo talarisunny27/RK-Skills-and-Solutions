@@ -129,6 +129,28 @@ export interface SectionResult {
     score: number;
 }
 
+/** One section in the rank analysis: your correct answers next to the class average and the topper. */
+export interface RankSectionComparison {
+    section: string;
+    total: number;
+    yourCorrect: number;
+    averageCorrect: number;
+    topCorrect: number;
+}
+
+/** Live standing among everyone who has submitted the exam so far (changes as more students submit). */
+export interface RankAnalysis {
+    rank: number;
+    totalAttempted: number;
+    percentile: number;
+    yourScore: number;
+    totalMarks: number;
+    topScore: number;
+    averageScore: number;
+    averagePercentage: number;
+    sections: RankSectionComparison[];
+}
+
 export interface ExamSubmitResponse {
     score: number;
     rightAnswers: number;
@@ -142,6 +164,8 @@ export interface ExamSubmitResponse {
     unanswered?: number;
     showSolutions?: boolean;
     sections?: SectionResult[];
+    /** Rank among students who have submitted; null/absent when unavailable (block is hidden). */
+    rankAnalysis?: RankAnalysis | null;
 }
 
 /** GET /api/exam/{id}/my-result: a stored attempt plus the questions to review it. */

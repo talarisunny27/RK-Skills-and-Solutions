@@ -2,15 +2,17 @@
 
 import { useState, useEffect, useLayoutEffect, useCallback, useRef } from "react";
 import { useParams, useRouter } from "next/navigation";
-import { ExamQuestion, ExamSettings, ExamSubmitResponse, MyExamResult, QuestionResult, SectionResult } from "@/app/lib/types";
+import { ExamQuestion, ExamSettings, ExamSubmitResponse, MyExamResult, QuestionResult, RankAnalysis, SectionResult } from "@/app/lib/types";
 import { useUser } from "@clerk/nextjs";
 import {
     Clock, CheckCircle2, AlertCircle, X, ChevronLeft, ChevronRight,
     Bookmark, Trash2, Send, Trophy, Target, ListChecks, Video, ShieldAlert,
-    Printer, Lightbulb, TrendingUp, TrendingDown, ClipboardCheck
+    Printer, Lightbulb, TrendingUp, TrendingDown, ClipboardCheck, LayoutGrid, Save
 } from "lucide-react";
-
-type QuestionStatus = "not-visited" | "not-answered" | "answered" | "marked" | "answered-marked";
+import {
+    QuestionStatus, STATUS_META, countStatuses, StatusStrip, PaletteLegend, PaletteGrid, QuestionPaletteSheet,
+} from "./QuestionPalette";
+import RankAnalysisCard, { normalizeRankAnalysis } from "./RankAnalysisCard";
 
 // Used until /info answers, and whenever it fails or comes from an older backend without settings:
 // the strictest rules, i.e. today's behaviour.
@@ -82,6 +84,8 @@ export default function ExamPage() {
     const [timeLeft, setTimeLeft] = useState(0);
     const [phase, setPhase] = useState<"instructions" | "exam" | "submitting" | "results">("instructions");
     const [confirmSubmit, setConfirmSubmit] = useState(false);
+    // Mobile/tablet question palette (bottom sheet); the desktop sidebar is always visible.
+    const [paletteOpen, setPaletteOpen] = useState(false);
     const [result, setResult] = useState<ExamSubmitResponse | null>(null);
     const [durationMinutes, setDurationMinutes] = useState(60);
     // Program exams send students back to their program folder instead of the general list.
@@ -566,9 +570,10 @@ export default function ExamPage() {
         return true;
     }, [NAV_COOLDOWN_MS]);
 
-    const goTo = (idx: number) => {
-        if (idx === currentIdx) return;
-        if (!canNavigate()) return;
+    /** Returns false when the navigation cooldown refused the move. */
+    const goTo = (idx: number): boolean => {
+        if (idx === currentIdx) return true;
+        if (!canNavigate()) return false;
         if (currentQ) {
             setStatuses(prev => ({
                 ...prev,
@@ -578,6 +583,7 @@ export default function ExamPage() {
             }));
         }
         setCurrentIdx(idx);
+        return true;
     };
 
     const selectOption = (opt: string) => {
@@ -648,12 +654,16 @@ export default function ExamPage() {
         handleSubmitRef.current = handleSubmit;
     }, [handleSubmit]);
 
-    const statusColor: Record<QuestionStatus, string> = {
-        "not-visited": "bg-gray-100 text-gray-500 border border-gray-200",
-        "not-answered": "bg-red-100 text-red-600 border border-red-200",
-        "answered": "bg-emerald-500 text-white border border-emerald-500",
-        "marked": "bg-amber-500 text-white border border-amber-500",
-        "answered-marked": "bg-emerald-500 text-white border-4 border-amber-400",
+    // Rank refresh for the report: refetches my-result and hands back only the rank block.
+    const refreshRank = async (): Promise<RankAnalysis | null> => {
+        try {
+            const res = await fetch(`/api/exam/${assessmentId}/my-result`, { cache: "no-store" });
+            if (!res.ok) return null;
+            const data = await res.json().catch(() => null);
+            return normalizeRankAnalysis(data?.rankAnalysis);
+        } catch {
+            return null;
+        }
     };
 
     if (loading) return (
@@ -716,6 +726,7 @@ export default function ExamPage() {
                     : null
             }
             answersAvailable={answersAvailable}
+            onRefreshRank={refreshRank}
             backLabel={programCode ? "Back to exam hall" : "Back to assessments"}
             onBack={() => router.push(backHref)}
         />
@@ -805,15 +816,19 @@ export default function ExamPage() {
     );
 
     // Main Exam UI
-    const answeredCount = Object.values(statuses).filter(s => s === "answered" || s === "answered-marked").length;
-    const markedCount = Object.values(statuses).filter(s => s === "marked" || s === "answered-marked").length;
+    // Status counts (the question on screen counts as visited); the five buckets add up to the total.
+    const statusCounts = countStatuses(questions, statuses, currentIdx);
+    const answeredCount = statusCounts["answered"] + statusCounts["answered-marked"];
+    const markedCount = statusCounts["marked"] + statusCounts["answered-marked"];
     const isTimeLow = timeLeft < 300;
+    const openSubmitConfirm = () => { setPaletteOpen(false); handleSubmit(false); };
 
     return (
         <div className="fixed inset-0 flex flex-col bg-gray-50 overflow-hidden select-none">
-            {/* Camera preview (only when this exam uses camera proctoring) */}
+            {/* Camera preview (only when this exam uses camera proctoring). Below lg it sits above the
+                two-row action bar so it never covers Save & Next / Mark & Next / Clear. */}
             {settings.cameraProctoring && (
-                <div className="fixed bottom-4 right-4 z-40 w-32 h-24 rounded-xl overflow-hidden border-2 border-indigo-500 shadow-lg bg-black">
+                <div className="fixed bottom-[8.75rem] right-2 z-40 w-24 h-[72px] md:bottom-[5.5rem] lg:bottom-4 lg:right-4 lg:w-32 lg:h-24 rounded-xl overflow-hidden border-2 border-indigo-500 shadow-lg bg-black">
                     <video ref={videoRef} autoPlay muted playsInline className="w-full h-full object-cover" />
                     <div className="absolute top-1 left-1 flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-black/60 text-[9px] font-bold text-white">
                         <Video className="w-2.5 h-2.5 text-rose-400" /> REC
@@ -823,7 +838,7 @@ export default function ExamPage() {
 
             {/* Violation banner */}
             {violationMessage && (
-                <div className="fixed top-4 left-1/2 -translate-x-1/2 z-50 flex items-center gap-2 px-4 py-2.5 rounded-xl bg-rose-600 text-white text-xs font-bold shadow-xl">
+                <div className="fixed top-4 left-1/2 -translate-x-1/2 z-50 w-max max-w-[calc(100vw-2rem)] flex items-center gap-2 px-4 py-2.5 rounded-xl bg-rose-600 text-white text-xs font-bold shadow-xl">
                     <ShieldAlert className="w-4 h-4 flex-shrink-0" />
                     {violationMessage} ({violations})
                 </div>
@@ -831,26 +846,29 @@ export default function ExamPage() {
 
             {/* Navigation cooldown notice */}
             {navBlockedMessage && (
-                <div className="fixed top-4 left-1/2 -translate-x-1/2 z-50 flex items-center gap-2 px-4 py-2.5 rounded-xl bg-gray-900 text-white text-xs font-bold shadow-xl">
+                <div className="fixed top-4 left-1/2 -translate-x-1/2 z-50 w-max max-w-[calc(100vw-2rem)] flex items-center gap-2 px-4 py-2.5 rounded-xl bg-gray-900 text-white text-xs font-bold shadow-xl">
                     <Clock className="w-4 h-4 flex-shrink-0" />
                     {navBlockedMessage}
                 </div>
             )}
 
             {/* Header */}
-            <header className="bg-white border-b border-gray-100 shadow-sm px-4 py-3 flex items-center justify-between gap-4 flex-shrink-0">
-                <div className="flex items-center gap-3 min-w-0">
-                    <div className="w-8 h-8 rounded-xl bg-indigo-600 flex items-center justify-center flex-shrink-0">
+            <header className="bg-white border-b border-gray-100 shadow-sm px-3 sm:px-4 py-2 sm:py-3 flex items-center justify-between gap-2 sm:gap-4 flex-shrink-0">
+                <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+                    <div className="w-8 h-8 rounded-xl bg-indigo-600 hidden min-[380px]:flex items-center justify-center flex-shrink-0">
                         <span className="text-white font-black text-xs">RK</span>
                     </div>
                     <div className="min-w-0">
                         <p className="text-sm font-black text-gray-900 truncate">{examTitle || `Assessment #${assessmentId}`}</p>
-                        <p className="text-[10px] text-gray-400 hidden sm:block">{questions.length} Questions • {sections.length} Sections</p>
+                        <p className="text-xs text-gray-400 hidden sm:block">{questions.length} Questions • {sections.length} Sections</p>
                     </div>
                 </div>
 
-                <div className="flex items-center gap-2 sm:gap-3">
-                    <div className={`flex items-center gap-2 px-3 py-1.5 rounded-xl border font-black text-sm tabular-nums
+                <div className="flex items-center gap-2 sm:gap-3 flex-shrink-0">
+                    <div
+                        role="timer"
+                        title="Time left"
+                        className={`flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3 py-1.5 rounded-xl border font-black text-sm tabular-nums
                         ${isTimeLow ? "bg-rose-50 border-rose-200 text-rose-600 animate-pulse" : "bg-gray-50 border-gray-200 text-gray-700"}`}>
                         <Clock className="w-4 h-4" />
                         {formatTime(timeLeft)}
@@ -863,32 +881,34 @@ export default function ExamPage() {
                                 router.push(backHref);
                             }
                         }}
-                        className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-gray-200 text-xs font-bold text-gray-600 hover:bg-gray-50 transition-all"
+                        aria-label="Exit exam"
+                        className="flex items-center justify-center gap-1.5 min-h-[40px] min-w-[40px] px-2.5 sm:px-3 py-1.5 rounded-xl border border-gray-200 text-xs font-bold text-gray-600 hover:bg-gray-50 transition-all"
                     >
-                        <X className="w-3.5 h-3.5" /> Exit
+                        <X className="w-4 h-4 sm:w-3.5 sm:h-3.5" /> <span className="hidden sm:inline">Exit</span>
                     </button>
                     <button
                         onClick={() => handleSubmit(false)}
-                        className="flex items-center gap-1.5 px-4 py-1.5 bg-indigo-600 text-white rounded-xl text-xs font-black hover:bg-indigo-700 transition-all shadow-sm"
+                        className="flex items-center gap-1.5 min-h-[40px] px-3 sm:px-4 py-1.5 bg-indigo-600 text-white rounded-xl text-xs font-black hover:bg-indigo-700 transition-all shadow-sm"
                     >
                         <Send className="w-3.5 h-3.5" /> Submit
                     </button>
                 </div>
             </header>
 
-            <div className="flex flex-1 overflow-hidden">
+            <div className="flex flex-1 min-h-0 overflow-hidden">
                 {/* Left Panel — Question */}
-                <div className="flex-1 flex flex-col overflow-hidden">
-                    {/* Section Tabs */}
-                    <div className="bg-white border-b border-gray-100 px-4 py-2 flex gap-2 overflow-x-auto no-scrollbar">
+                <div className="flex-1 min-w-0 flex flex-col overflow-hidden">
+                    {/* Section Tabs (scroll sideways on phones) */}
+                    <div className="bg-white border-b border-gray-100 px-3 sm:px-4 py-2 flex gap-2 overflow-x-auto no-scrollbar flex-shrink-0" role="group" aria-label="Sections">
                         {sections.map(sec => (
                             <button
                                 key={sec}
+                                aria-pressed={currentSection === sec}
                                 onClick={() => {
                                     const firstQ = questions.find(q => q.section === sec);
                                     if (firstQ) goTo(questions.indexOf(firstQ));
                                 }}
-                                className={`px-3 py-1 rounded-lg text-xs font-bold whitespace-nowrap transition-all border
+                                className={`flex-shrink-0 min-h-[36px] px-3 py-1 rounded-lg text-xs font-bold whitespace-nowrap transition-all border
                                     ${currentSection === sec ? "bg-indigo-600 text-white border-indigo-600" : "bg-white text-gray-600 border-gray-200 hover:border-indigo-200"}`}
                             >
                                 {sec}
@@ -896,26 +916,20 @@ export default function ExamPage() {
                         ))}
                     </div>
 
-                    {/* Shortcuts */}
-                    <div className="bg-gray-50 border-b border-gray-100 px-4 py-1.5 flex items-center gap-3 text-[10px] text-gray-400 font-bold">
-                        <button onClick={saveAndNext} className="hover:text-indigo-600 transition-colors">Save & Next</button>
-                        <span>•</span>
-                        <button onClick={markAndNext} className="hover:text-amber-600 transition-colors">Mark & Next</button>
-                        <span>•</span>
-                        <button onClick={clearAnswer} className="hover:text-rose-600 transition-colors">Clear</button>
+                    {/* Status strip: always visible, same colours as the palette legend */}
+                    <div className="bg-gray-50 border-b border-gray-100 px-3 sm:px-4 py-2 flex-shrink-0">
+                        <StatusStrip counts={statusCounts} />
                     </div>
 
                     {/* Question */}
                     {currentQ && (
-                        <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-6">
-                            <div className="flex items-start justify-between gap-4">
-                                <div className="flex-1">
-                                    <p className="text-xs font-bold text-gray-400 uppercase tracking-wider mb-1">Question No. {currentIdx + 1}</p>
-                                    <p className="text-gray-900 font-medium leading-relaxed text-sm sm:text-base">{currentQ.text}</p>
-                                </div>
-                                <span className="flex-shrink-0 text-[10px] font-black px-2 py-1 rounded-lg bg-indigo-50 text-indigo-600 border border-indigo-100">
-                                    {currentQ.difficulty}
-                                </span>
+                        <div className={`flex-1 min-h-0 overflow-y-auto p-4 sm:p-6 space-y-6 ${settings.cameraProctoring ? "pb-24 lg:pb-6" : ""}`}>
+                            <div>
+                                <p className="text-xs font-bold text-gray-400 uppercase tracking-wider mb-1">
+                                    Question No. {currentIdx + 1}
+                                    <span className="normal-case tracking-normal font-semibold"> of {questions.length}</span>
+                                </p>
+                                <p className="text-gray-900 font-medium leading-relaxed text-sm sm:text-base whitespace-pre-line break-words">{currentQ.text}</p>
                             </div>
 
                             {/* Options */}
@@ -931,7 +945,8 @@ export default function ExamPage() {
                                         <button
                                             key={key}
                                             onClick={() => selectOption(key)}
-                                            className={`w-full flex items-center gap-4 p-4 rounded-2xl border text-left transition-all
+                                            aria-pressed={selected}
+                                            className={`w-full flex items-center gap-3 sm:gap-4 p-3 sm:p-4 min-h-[52px] rounded-2xl border text-left transition-all
                                                 ${selected
                                                     ? "bg-indigo-50 border-indigo-400 shadow-sm"
                                                     : "bg-white border-gray-200 hover:border-indigo-300 hover:bg-indigo-50/40"}`}
@@ -940,7 +955,7 @@ export default function ExamPage() {
                                                 ${selected ? "bg-indigo-600 text-white" : "bg-gray-100 text-gray-500"}`}>
                                                 {key}
                                             </div>
-                                            <span className={`text-sm ${selected ? "text-indigo-900 font-semibold" : "text-gray-700"}`}>{val}</span>
+                                            <span className={`min-w-0 break-words text-sm ${selected ? "text-indigo-900 font-semibold" : "text-gray-700"}`}>{val}</span>
                                         </button>
                                     );
                                 })}
@@ -948,34 +963,60 @@ export default function ExamPage() {
                         </div>
                     )}
 
-                    {/* Navigation Footer */}
-                    <div className="bg-white border-t border-gray-100 px-4 py-3 flex items-center justify-between gap-3 flex-shrink-0">
-                        <button
-                            onClick={() => goTo(Math.max(0, currentIdx - 1))}
-                            disabled={currentIdx === 0}
-                            className="flex items-center gap-1.5 px-4 py-2 border border-gray-200 rounded-xl text-sm font-bold text-gray-600 hover:bg-gray-50 disabled:opacity-40 disabled:cursor-not-allowed transition-all"
-                        >
-                            <ChevronLeft className="w-4 h-4" /> Prev
-                        </button>
-                        <div className="flex gap-2">
-                            <button onClick={markAndNext} className="flex items-center gap-1.5 px-4 py-2 border border-amber-200 bg-amber-50 text-amber-700 rounded-xl text-sm font-bold hover:bg-amber-100 transition-all">
-                                <Bookmark className="w-3.5 h-3.5 fill-amber-500" /> Mark & Next
+                    {/* Action bar. Phones: Mark & Next / Clear / Palette on top, Prev / Save & Next / Next below.
+                        md and up: one row. */}
+                    <div className="bg-white border-t border-gray-100 px-3 sm:px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] flex flex-col gap-2 md:flex-row md:items-center md:justify-between md:gap-3 flex-shrink-0">
+                        <div className="grid grid-cols-3 gap-2 md:flex">
+                            <button
+                                onClick={markAndNext}
+                                className="flex items-center justify-center gap-1 sm:gap-1.5 min-h-[44px] px-2 sm:px-4 py-2 border border-amber-200 bg-amber-50 text-amber-700 rounded-xl text-xs sm:text-sm font-bold leading-tight text-center hover:bg-amber-100 transition-all"
+                            >
+                                <Bookmark className="w-3.5 h-3.5 flex-shrink-0 fill-amber-500" /> Mark & Next
                             </button>
-                            <button onClick={clearAnswer} className="flex items-center gap-1.5 px-3 py-2 border border-gray-200 rounded-xl text-sm font-bold text-gray-500 hover:bg-gray-50 transition-all">
-                                <Trash2 className="w-3.5 h-3.5" /> Clear
+                            <button
+                                onClick={clearAnswer}
+                                className="flex items-center justify-center gap-1 sm:gap-1.5 min-h-[44px] px-2 sm:px-3 py-2 border border-gray-200 rounded-xl text-xs sm:text-sm font-bold text-gray-500 hover:bg-gray-50 transition-all"
+                            >
+                                <Trash2 className="w-3.5 h-3.5 flex-shrink-0" /> Clear
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => setPaletteOpen(true)}
+                                aria-haspopup="dialog"
+                                aria-expanded={paletteOpen}
+                                aria-label={`Question palette: ${answeredCount} of ${questions.length} answered`}
+                                className="lg:hidden flex items-center justify-center gap-1 sm:gap-1.5 min-h-[44px] px-2 sm:px-3 py-2 border border-indigo-200 bg-indigo-50 text-indigo-700 rounded-xl text-xs sm:text-sm font-bold hover:bg-indigo-100 transition-all"
+                            >
+                                <LayoutGrid className="w-3.5 h-3.5 flex-shrink-0" /> Palette
+                                <span className="tabular-nums text-indigo-500">{answeredCount}/{questions.length}</span>
                             </button>
                         </div>
-                        <button
-                            onClick={() => goTo(Math.min(questions.length - 1, currentIdx + 1))}
-                            disabled={currentIdx === questions.length - 1}
-                            className="flex items-center gap-1.5 px-4 py-2 bg-indigo-600 text-white rounded-xl text-sm font-bold hover:bg-indigo-700 disabled:opacity-40 disabled:cursor-not-allowed transition-all"
-                        >
-                            Next <ChevronRight className="w-4 h-4" />
-                        </button>
+                        <div className="flex gap-2">
+                            <button
+                                onClick={() => goTo(Math.max(0, currentIdx - 1))}
+                                disabled={currentIdx === 0}
+                                className="flex items-center justify-center gap-1 sm:gap-1.5 min-h-[44px] px-3 sm:px-4 py-2 border border-gray-200 rounded-xl text-sm font-bold text-gray-600 hover:bg-gray-50 disabled:opacity-40 disabled:cursor-not-allowed transition-all"
+                            >
+                                <ChevronLeft className="w-4 h-4" /> Prev
+                            </button>
+                            <button
+                                onClick={saveAndNext}
+                                className="flex-1 md:flex-none flex items-center justify-center gap-1.5 min-h-[44px] px-4 py-2 bg-emerald-600 text-white rounded-xl text-sm font-black hover:bg-emerald-700 transition-all shadow-sm"
+                            >
+                                <Save className="w-4 h-4" /> {currentIdx === questions.length - 1 ? "Save" : "Save & Next"}
+                            </button>
+                            <button
+                                onClick={() => goTo(Math.min(questions.length - 1, currentIdx + 1))}
+                                disabled={currentIdx === questions.length - 1}
+                                className="flex items-center justify-center gap-1 sm:gap-1.5 min-h-[44px] px-3 sm:px-4 py-2 bg-indigo-600 text-white rounded-xl text-sm font-bold hover:bg-indigo-700 disabled:opacity-40 disabled:cursor-not-allowed transition-all"
+                            >
+                                Next <ChevronRight className="w-4 h-4" />
+                            </button>
+                        </div>
                     </div>
                 </div>
 
-                {/* Right Panel — Navigator */}
+                {/* Right Panel — Navigator (desktop) */}
                 <div className="hidden lg:flex flex-col w-72 bg-white border-l border-gray-100 overflow-y-auto">
                     {/* User Info */}
                     <div className="p-4 border-b border-gray-100">
@@ -985,60 +1026,54 @@ export default function ExamPage() {
                             </div>
                             <div className="min-w-0">
                                 <p className="text-sm font-bold text-gray-900 truncate">{user?.fullName ?? "Student"}</p>
-                                <p className="text-[10px] text-gray-400">Student ID: {user?.id?.slice(-6)}</p>
+                                <p className="text-xs text-gray-400">Student ID: {user?.id?.slice(-6)}</p>
                             </div>
                         </div>
                         <div className="mt-3 grid grid-cols-2 gap-2">
                             <div className="bg-indigo-50 rounded-xl p-2 text-center">
                                 <p className="text-lg font-black text-indigo-600">{answeredCount}</p>
-                                <p className="text-[10px] text-indigo-500 font-bold">Answered</p>
+                                <p className="text-xs text-indigo-500 font-bold">Answered</p>
                             </div>
                             <div className="bg-amber-50 rounded-xl p-2 text-center">
                                 <p className="text-lg font-black text-amber-600">{markedCount}</p>
-                                <p className="text-[10px] text-amber-500 font-bold">Marked</p>
+                                <p className="text-xs text-amber-500 font-bold">Marked</p>
                             </div>
                         </div>
                     </div>
 
-                    {/* Legend */}
-                    <div className="p-4 border-b border-gray-100 space-y-2">
-                        <p className="text-[10px] font-black text-gray-400 uppercase tracking-wider mb-3">Legend</p>
-                        {[
-                            { color: "bg-indigo-600", label: "Current" },
-                            { color: "bg-emerald-500", label: "Answered" },
-                            { color: "bg-red-400", label: "Not Answered" },
-                            { color: "bg-amber-500", label: "Marked" },
-                            { color: "bg-gray-100 border border-gray-200", label: "Not Visited" },
-                        ].map(({ color, label }) => (
-                            <div key={label} className="flex items-center gap-2">
-                                <div className={`w-5 h-5 rounded-md ${color} flex-shrink-0`} />
-                                <span className="text-xs text-gray-600">{label}</span>
-                            </div>
-                        ))}
+                    {/* Legend with counts */}
+                    <div className="p-4 border-b border-gray-100">
+                        <p className="text-xs font-black text-gray-400 uppercase tracking-wider mb-3">Legend</p>
+                        <PaletteLegend counts={statusCounts} />
                     </div>
 
                     {/* Question Palette */}
                     <div className="p-4 flex-1">
-                        <p className="text-[10px] font-black text-gray-400 uppercase tracking-wider mb-3">Question Palette</p>
-                        <div className="flex flex-wrap gap-2">
-                            {questions.map((q, idx) => {
-                                const st = statuses[q.id] ?? "not-visited";
-                                const isCurrent = idx === currentIdx;
-                                return (
-                                    <button
-                                        key={q.id}
-                                        onClick={() => goTo(idx)}
-                                        className={`w-9 h-9 rounded-xl text-xs font-black transition-all
-                                            ${isCurrent ? "ring-2 ring-offset-1 ring-indigo-600 bg-indigo-600 text-white" : statusColor[st]}`}
-                                    >
-                                        {idx + 1}
-                                    </button>
-                                );
-                            })}
-                        </div>
+                        <p className="text-xs font-black text-gray-400 uppercase tracking-wider mb-3">Question Palette</p>
+                        <PaletteGrid
+                            questions={questions}
+                            statuses={statuses}
+                            currentIdx={currentIdx}
+                            onJump={idx => { goTo(idx); }}
+                        />
+                        {/* Room for the camera preview, which sits over the bottom of this panel. */}
+                        {settings.cameraProctoring && <div className="h-28" aria-hidden="true" />}
                     </div>
                 </div>
             </div>
+
+            {/* Mobile / tablet question palette */}
+            {paletteOpen && phase === "exam" && (
+                <QuestionPaletteSheet
+                    questions={questions}
+                    statuses={statuses}
+                    currentIdx={currentIdx}
+                    counts={statusCounts}
+                    onJump={goTo}
+                    onSubmit={openSubmitConfirm}
+                    onClose={() => setPaletteOpen(false)}
+                />
+            )}
 
             {/* Fullscreen Exit Warning */}
             {fullscreenExitCountdown !== null && (
@@ -1085,25 +1120,55 @@ export default function ExamPage() {
             {/* Confirm Submit Modal */}
             {confirmSubmit && (
                 <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-                    <div className="absolute inset-0 bg-black/40 backdrop-blur-sm" onClick={() => setConfirmSubmit(false)} />
-                    <div className="relative bg-white rounded-2xl shadow-2xl max-w-sm w-full p-6 space-y-4">
+                    <div className="absolute inset-0 bg-black/40 backdrop-blur-sm" onClick={() => setConfirmSubmit(false)} aria-hidden="true" />
+                    <div
+                        role="dialog"
+                        aria-modal="true"
+                        aria-labelledby="submit-confirm-title"
+                        className="relative bg-white rounded-2xl shadow-2xl max-w-md w-full max-h-[90vh] overflow-y-auto p-5 sm:p-6 space-y-4"
+                    >
                         <div className="flex items-center gap-3">
-                            <div className="w-12 h-12 bg-amber-100 rounded-2xl flex items-center justify-center">
+                            <div className="w-12 h-12 flex-shrink-0 bg-amber-100 rounded-2xl flex items-center justify-center">
                                 <AlertCircle className="w-6 h-6 text-amber-600" />
                             </div>
                             <div>
-                                <h3 className="font-black text-gray-900">Submit Exam?</h3>
+                                <h3 id="submit-confirm-title" className="font-black text-gray-900">Submit Exam?</h3>
                                 <p className="text-xs text-gray-500">This action cannot be undone.</p>
                             </div>
                         </div>
-                        <div className="bg-gray-50 rounded-xl p-4 grid grid-cols-3 gap-3 text-center text-sm">
-                            <div><p className="font-black text-emerald-600">{answeredCount}</p><p className="text-[10px] text-gray-400">Answered</p></div>
-                            <div><p className="font-black text-amber-600">{markedCount}</p><p className="text-[10px] text-gray-400">Marked</p></div>
-                            <div><p className="font-black text-gray-600">{questions.length - answeredCount - Object.values(statuses).filter(s => s === "not-answered").length}</p><p className="text-[10px] text-gray-400">Not Visited</p></div>
+
+                        {/* Exam summary, like a standard exam portal */}
+                        <div className="rounded-xl border border-gray-100 overflow-hidden">
+                            <table className="w-full text-sm">
+                                <caption className="sr-only">Exam summary before submitting</caption>
+                                <tbody>
+                                    {STATUS_META.map(m => (
+                                        <tr key={m.key} className="border-b border-gray-100 last:border-b-0">
+                                            <th scope="row" className="py-2.5 pl-3 pr-2 text-left font-semibold text-gray-700">
+                                                <span className="flex items-center gap-2">
+                                                    <span aria-hidden="true" className={`h-4 w-4 flex-shrink-0 rounded ${m.swatch}`} />
+                                                    {m.label}
+                                                </span>
+                                            </th>
+                                            <td className="py-2.5 pl-2 pr-3 text-right font-black tabular-nums text-gray-900">{statusCounts[m.key]}</td>
+                                        </tr>
+                                    ))}
+                                    <tr className="bg-gray-50">
+                                        <th scope="row" className="py-2.5 pl-3 pr-2 text-left font-black text-gray-900">Total questions</th>
+                                        <td className="py-2.5 pl-2 pr-3 text-right font-black tabular-nums text-gray-900">{questions.length}</td>
+                                    </tr>
+                                </tbody>
+                            </table>
                         </div>
+                        <p className="text-xs text-gray-500">
+                            {answeredCount} of {questions.length} questions will be evaluated
+                            {statusCounts["answered-marked"] > 0 ? " (answered & marked questions included)" : ""}.
+                            {" "}Time left: <span className="font-bold tabular-nums text-gray-700">{formatTime(timeLeft)}</span>
+                        </p>
+
                         <div className="flex gap-3">
-                            <button onClick={() => setConfirmSubmit(false)} className="flex-1 py-2.5 border border-gray-200 rounded-xl font-bold text-gray-600 hover:bg-gray-50 transition-all">Cancel</button>
-                            <button onClick={() => handleSubmit(true)} className="flex-1 py-2.5 bg-indigo-600 text-white rounded-xl font-black hover:bg-indigo-700 transition-all">
+                            <button onClick={() => setConfirmSubmit(false)} className="flex-1 min-h-[44px] py-2.5 border border-gray-200 rounded-xl font-bold text-gray-600 hover:bg-gray-50 transition-all">Cancel</button>
+                            <button onClick={() => handleSubmit(true)} className="flex-1 min-h-[44px] py-2.5 bg-indigo-600 text-white rounded-xl font-black hover:bg-indigo-700 transition-all">
                                 Submit
                             </button>
                         </div>
@@ -1138,6 +1203,8 @@ interface ExamReportProps {
     timeTakenSec: number | null;
     /** false for old attempts without stored answers: no section table / question review. */
     answersAvailable: boolean;
+    /** Refetches my-result and returns only its rank analysis (null when unavailable). */
+    onRefreshRank: () => Promise<RankAnalysis | null>;
     backLabel: string;
     onBack: () => void;
 }
@@ -1171,8 +1238,9 @@ function deriveSections(results: QuestionResult[], questions: ExamQuestion[]): S
     return order.map(s => map.get(s)!);
 }
 
-function ExamReport({ result, questions, examTitle, timeTakenSec, answersAvailable, backLabel, onBack }: ExamReportProps) {
+function ExamReport({ result, questions, examTitle, timeTakenSec, answersAvailable, onRefreshRank, backLabel, onBack }: ExamReportProps) {
     const [filter, setFilter] = useState<ReviewFilter>("all");
+    const rankAnalysis = normalizeRankAnalysis(result.rankAnalysis);
 
     const results = Array.isArray(result.results) ? result.results : [];
     const byId = new Map(results.map(r => [r.questionId, r]));
@@ -1287,6 +1355,11 @@ function ExamReport({ result, questions, examTitle, timeTakenSec, answersAvailab
                         ))}
                     </div>
                 </section>
+
+                {/* Rank analysis (hidden when the backend sends none) */}
+                {rankAnalysis && (
+                    <RankAnalysisCard initial={rankAnalysis} onRefresh={onRefreshRank} cardClass={cardClass} />
+                )}
 
                 {!answersAvailable && (
                     <section className={`${cardClass} flex items-start gap-3`}>

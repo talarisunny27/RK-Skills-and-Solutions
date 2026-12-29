@@ -4,8 +4,14 @@ import com.rk.dashboard.model.ExamSettingsDTO;
 import com.rk.dashboard.model.QuestionDTO;
 import com.rk.dashboard.model.QuestionKey;
 import com.rk.dashboard.model.QuestionRow;
+import org.jooq.Condition;
 import org.jooq.DSLContext;
+import org.jooq.Field;
+import org.jooq.Record1;
+import org.jooq.Select;
+import org.jooq.impl.DSL;
 import org.springframework.stereotype.Repository;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDateTime;
@@ -247,6 +253,58 @@ public class ExamRepository {
            .orderBy(ATTEMPT_ANSWERS.QUESTION_ID.asc())
            .forEach(r -> out.put(r.get(ATTEMPT_ANSWERS.QUESTION_ID), r.get(ATTEMPT_ANSWERS.SELECTED_ANSWER)));
         return out;
+    }
+
+    // ── Rank analysis ─────────────────────────────────────────────────────
+
+    /** One pool attempt's stored score (no user identity). */
+    public record PoolAttempt(int attemptId, int score) {}
+
+    /** Correct answers of one pool attempt in one raw section (as stored on the questions), from stored answers. */
+    public record PoolSectionRow(int attemptId, String section, int correct) {}
+
+    /**
+     * Other students' attempts for a rank analysis: one per student (the first or the latest attempt), plus the
+     * correct answers per section of those attempts' stored answers joined to the exam's current questions.
+     * An attempt with no row in {@code sections} has no usable stored answers.
+     */
+    public record RankPool(List<PoolAttempt> attempts, List<PoolSectionRow> sections) {}
+
+    /**
+     * Two aggregate queries, no per-student round trips. Runs in a savepoint when called inside a transaction
+     * (NESTED) so a failure here can be swallowed without aborting the caller's transaction (e.g. a submit).
+     *
+     * @param excludeUserId the reporting student, whose own attempt the caller adds
+     * @param first         true → each student's first (lowest id) attempt, false → latest (highest id)
+     */
+    @Transactional(propagation = Propagation.NESTED)
+    public RankPool findRankPool(int assessmentId, String excludeUserId, boolean first) {
+        Field<Integer> pick = first ? DSL.min(USER_ATTEMPTS.ID) : DSL.max(USER_ATTEMPTS.ID);
+        Condition others = excludeUserId == null ? DSL.trueCondition() : USER_ATTEMPTS.USER_ID.ne(excludeUserId);
+        Select<Record1<Integer>> chosen = dsl.select(pick)
+                .from(USER_ATTEMPTS)
+                .where(USER_ATTEMPTS.ASSESSMENT_ID.eq(assessmentId))
+                .and(others)
+                .groupBy(USER_ATTEMPTS.USER_ID);
+
+        List<PoolAttempt> attempts = dsl.select(USER_ATTEMPTS.ID, USER_ATTEMPTS.SCORE)
+                .from(USER_ATTEMPTS)
+                .where(USER_ATTEMPTS.ID.in(chosen))
+                .fetch(r -> new PoolAttempt(r.get(USER_ATTEMPTS.ID), r.get(USER_ATTEMPTS.SCORE)));
+
+        Field<String> answer = DSL.upper(DSL.trim(ATTEMPT_ANSWERS.SELECTED_ANSWER));
+        Condition correct = answer.in("A", "B", "C", "D")
+                .and(answer.eq(DSL.upper(DSL.trim(QUESTIONS.CORRECT_ANSWER))));
+        Field<Integer> correctCount = DSL.count().filterWhere(correct).as("correct");
+        List<PoolSectionRow> sections = dsl.select(ATTEMPT_ANSWERS.ATTEMPT_ID, QUESTIONS.SECTION, correctCount)
+                .from(ATTEMPT_ANSWERS)
+                .join(QUESTIONS).on(QUESTIONS.ID.eq(ATTEMPT_ANSWERS.QUESTION_ID))
+                .where(QUESTIONS.ASSESSMENT_ID.eq(assessmentId))
+                .and(ATTEMPT_ANSWERS.ATTEMPT_ID.in(chosen))
+                .groupBy(ATTEMPT_ANSWERS.ATTEMPT_ID, QUESTIONS.SECTION)
+                .fetch(r -> new PoolSectionRow(r.get(ATTEMPT_ANSWERS.ATTEMPT_ID), r.get(QUESTIONS.SECTION),
+                        r.get(correctCount)));
+        return new RankPool(attempts, sections);
     }
 
     /** TIMESTAMP columns hold the JVM's local time; attach that zone for an unambiguous ISO-8601 instant. */

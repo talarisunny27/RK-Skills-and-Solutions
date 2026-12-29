@@ -134,7 +134,7 @@ def main():
     s, b = call("POST", f"{P}/register", {"userId": A, "rollNumber": a_roll, "name": a_name, "verifiedEmails": [a_email]})
     check("/register alias behaves like /enter", s == 200 and b.get("hallOpen"), (s, b))
 
-    # --- one attempt, no answer key
+    # --- one attempt, answer key per settings, stored answers, rank analysis
     s, qs = call("GET", f"{base}/exam/{exam_id}/questions?college=ALL&userId={A}")
     check("questions while inside hall -> 200", s == 200 and isinstance(qs, list) and len(qs) > 0, s)
     answers = {str(q["id"]): "A" for q in qs[:3]} if isinstance(qs, list) else {}
@@ -150,6 +150,11 @@ def main():
     check("submit response: sections add up, unanswered, attemptId",
           s == 200 and sum(x["total"] for x in secs) == len(qs) and res.get("unanswered") == len(qs) - len(answers)
           and isinstance(res.get("attemptId"), int) and sum(x["correct"] for x in secs) == res["rightAnswers"], (s, secs))
+    ra = res.get("rankAnalysis") if isinstance(res, dict) else None
+    check("submit response: rankAnalysis present (rank >= 1, sections, no other students' ids)",
+          isinstance(ra, dict) and ra.get("rank", 0) >= 1 and ra.get("totalAttempted", 0) >= 1
+          and ra.get("yourScore") == res.get("score") and len(ra.get("sections", [])) == len(secs)
+          and "userId" not in json.dumps(ra), ra)
     s, mr = call("GET", f"{base}/exam/{exam_id}/my-result?userId={A}")
     mine_answers = {str(r["questionId"]): r["userAnswer"] for r in (mr.get("results") or [])} if s == 200 else {}
     check("my-result: stored answers come back, questions included, key still hidden",
@@ -158,6 +163,7 @@ def main():
           and sum(1 for v in mine_answers.values() if v) == len(answers)
           and all(r.get("correctAnswer") is None for r in mr["results"])
           and all("correctAnswer" not in q for q in mr["questions"]), (s, {k: mr.get(k) for k in ("answersAvailable", "score")} if s == 200 else mr))
+    check("my-result: rankAnalysis present", s == 200 and isinstance(mr.get("rankAnalysis"), dict), (s, mr.get("rankAnalysis") if s == 200 else mr))
     shown_settings = {**hidden_settings, "showSolutions": True}
     call("PUT", f"{base}/exam/{exam_id}/settings", shown_settings)
     s, mr = call("GET", f"{base}/exam/{exam_id}/my-result?userId={A}")

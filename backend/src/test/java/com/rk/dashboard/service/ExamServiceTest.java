@@ -61,6 +61,7 @@ class ExamServiceTest {
         when(programs.isProgramExamCollege("ALL")).thenReturn(false);
         when(exams.findSettings(anyInt())).thenReturn(Optional.empty());
         when(exams.findQuestionKeys(anyInt())).thenReturn(QUESTIONS);
+        when(exams.findRankPool(anyInt(), any(), anyBoolean())).thenReturn(new ExamRepository.RankPool(List.of(), List.of()));
     }
 
     // ── Settings ──────────────────────────────────────────────────────────

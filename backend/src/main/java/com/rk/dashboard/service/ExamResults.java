@@ -68,7 +68,12 @@ public final class ExamResults {
     }
 
     static String sectionOf(QuestionKey q) {
-        return q.section() == null || q.section().isBlank() ? DEFAULT_SECTION : q.section().trim();
+        return sectionName(q.section());
+    }
+
+    /** A question's section as shown: trimmed, blank or null → "General". */
+    static String sectionName(String raw) {
+        return raw == null || raw.isBlank() ? DEFAULT_SECTION : raw.trim();
     }
 
     /** Distinct sections in order of first appearance. */
