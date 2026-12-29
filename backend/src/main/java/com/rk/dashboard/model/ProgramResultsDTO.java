@@ -10,12 +10,19 @@ public record ProgramResultsDTO(
     List<String> sectionNames,
     List<QuestionStatDTO> questionStats
 ) {
-    public record Assessment(int id, String title, String date, int duration, int questionCount) {}
+    /** maxScore = questionCount × marksPerCorrect; negativeMarksPerWrong is deducted per wrong answer (0 = none). */
+    public record Assessment(int id, String title, String date, int duration, int questionCount, double maxScore,
+                             double marksPerCorrect, double negativeMarksPerWrong) {
+        /** With the default marking (10 per correct answer, no negative marking). */
+        public Assessment(int id, String title, String date, int duration, int questionCount) {
+            this(id, title, date, duration, questionCount, questionCount * 10.0, 10, 0);
+        }
+    }
 
     /**
      * averagePercentage is over attempted students (1 decimal); averagePercentage/highestScore/lowestScore are null
      * when nobody attempted. passCount = attempted students with percentage >= 40.
      */
     public record Summary(int rosterSize, int registered, int attempted, Double averagePercentage,
-                          Integer highestScore, Integer lowestScore, int passCount) {}
+                          Double highestScore, Double lowestScore, int passCount) {}
 }

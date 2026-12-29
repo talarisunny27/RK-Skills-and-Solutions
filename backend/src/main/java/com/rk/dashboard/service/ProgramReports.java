@@ -103,6 +103,18 @@ final class ProgramReports {
                                                Collection<AttemptRow> attempts, int totalQuestions,
                                                List<QuestionKey> questions,
                                                Map<Integer, Map<Integer, String>> answersByAttempt) {
+        return buildRows(roster, registeredRolls, attempts, totalQuestions, questions, answersByAttempt, Scoring.DEFAULT);
+    }
+
+    /**
+     * As {@link #buildRows(List, Set, Collection, int, List, Map)} with the exam's scoring: score = right × marks
+     * per correct − wrong × negative marks; percentage = score / (questions × marks per correct) × 100.
+     */
+    static List<ProgramResultRowDTO> buildRows(List<ProgramStudentRow> roster, Set<String> registeredRolls,
+                                               Collection<AttemptRow> attempts, int totalQuestions,
+                                               List<QuestionKey> questions,
+                                               Map<Integer, Map<Integer, String>> answersByAttempt,
+                                               Scoring scoring) {
         Map<String, AttemptRow> first = firstAttempts(attempts, registeredRolls);
         Map<String, Integer> counts = new LinkedHashMap<>();
         for (AttemptRow a : attempts) {
@@ -117,11 +129,12 @@ final class ProgramReports {
                 rows.add(new ProgramResultRowDTO(s.rollNumber(), s.name(), s.branch(), s.batch(), s.email(),
                         registered, false, null, null, null, null, totalQuestions, null, null, attemptCount, List.of()));
             } else {
+                double score = scoring.score(a.rightAnswers(), a.wrongAnswers());
                 rows.add(new ProgramResultRowDTO(s.rollNumber(), s.name(), s.branch(), s.batch(), s.email(),
-                        true, true, a.score(), a.rightAnswers(), a.wrongAnswers(),
+                        true, true, score, a.rightAnswers(), a.wrongAnswers(),
                         unanswered(totalQuestions, a.rightAnswers(), a.wrongAnswers()), totalQuestions,
-                        percentage(a.rightAnswers(), totalQuestions), a.attemptDate(), attemptCount,
-                        sectionScores(questions, answersByAttempt.get(a.id()))));
+                        totalQuestions <= 0 ? 0.0 : round1(scoring.percentage(score, totalQuestions)), a.attemptDate(),
+                        attemptCount, sectionScores(questions, answersByAttempt.get(a.id()))));
             }
         }
         return rows;
@@ -172,7 +185,7 @@ final class ProgramReports {
 
     /** Dense rank by score (desc) among attempted rows, aligned with {@code rows}; null for not attempted. */
     static List<Integer> denseRanks(List<ProgramResultRowDTO> rows) {
-        List<Integer> distinct = rows.stream().filter(ProgramResultRowDTO::attempted).map(ProgramResultRowDTO::score)
+        List<Double> distinct = rows.stream().filter(ProgramResultRowDTO::attempted).map(ProgramResultRowDTO::score)
                 .filter(java.util.Objects::nonNull).distinct().sorted(java.util.Comparator.reverseOrder()).toList();
         List<Integer> ranks = new ArrayList<>(rows.size());
         for (ProgramResultRowDTO r : rows) {
@@ -215,7 +228,7 @@ final class ProgramReports {
     static ProgramResultsDTO.Summary summarize(List<ProgramResultRowDTO> rows) {
         int registered = 0, attempted = 0, passed = 0;
         double pctSum = 0;
-        Integer highest = null, lowest = null;
+        Double highest = null, lowest = null;
         for (ProgramResultRowDTO r : rows) {
             if (r.registered()) registered++;
             if (!r.attempted()) continue;
@@ -274,6 +287,7 @@ final class ProgramReports {
             setText(info, 0, "Exam date: " + (isBlank(exam.date()) ? "-" : exam.date())
                     + "   Duration: " + exam.duration() + " min"
                     + "   Questions: " + exam.questionCount()
+                    + "   Marking: " + markingText(exam)
                     + "   Generated: " + generated + " IST", null, null);
 
             int headerRow = 3;
@@ -338,6 +352,8 @@ final class ProgramReports {
         r = pair(sheet, r, "Exam date", isBlank(exam.date()) ? "-" : exam.date(), bold, widths);
         r = pair(sheet, r, "Duration (min)", exam.duration(), bold, widths);
         r = pair(sheet, r, "Total questions", exam.questionCount(), bold, widths);
+        r = pair(sheet, r, "Maximum marks", exam.maxScore(), bold, widths);
+        r = pair(sheet, r, "Marking", markingText(exam), bold, widths);
         r = pair(sheet, r, "Roster size", s.rosterSize(), bold, widths);
         r = pair(sheet, r, "Registered", s.registered(), bold, widths);
         r = pair(sheet, r, "Attempted", s.attempted(), bold, widths);
@@ -420,6 +436,18 @@ final class ProgramReports {
             setNumber(row, 3, g.averagePercentage(), widths);
         }
         return r;
+    }
+
+    /** "+1 per correct, -0.25 per wrong (max 50)" or "+10 per correct, no negative marking (max 500)". */
+    static String markingText(ProgramResultsDTO.Assessment exam) {
+        String max = " (max " + plain(exam.maxScore()) + ")";
+        return "+" + plain(exam.marksPerCorrect()) + " per correct, "
+                + (exam.negativeMarksPerWrong() > 0 ? "-" + plain(exam.negativeMarksPerWrong()) + " per wrong"
+                : "no negative marking") + max;
+    }
+
+    private static String plain(double v) {
+        return java.math.BigDecimal.valueOf(v).stripTrailingZeros().toPlainString();
     }
 
     private static int pair(Sheet sheet, int r, String label, Object value, CellStyle bold, ColumnWidths widths) {

@@ -34,15 +34,52 @@ import type {
     ProgramResultRow,
     ProgramResults,
 } from "@/app/lib/programs";
+import { formatMarks } from "@/app/lib/exam-format";
 
 type Filter = "all" | "attempted" | "not-attempted" | "not-registered";
 /** "sec:<name>" sorts by marks in that section. */
 type SortKey = "roll" | "name" | "score" | `sec:${string}`;
 type SortDir = "asc" | "desc";
 
-/** Scoring rule of the exam engine: 10 marks per correct answer, no negative marking. */
-const MARKS_PER_CORRECT = 10;
 const PASS_PERCENT = 40;
+
+/**
+ * Marks the exam is out of, for the "out of N marks" hints. Scoring is per exam (e.g. +1 / −0.25), so: the
+ * backend's maxScore when sent; else solved exactly from attempted rows (score = right × m − wrong × n) and
+ * checked against every row; null (hint hidden) when the rows don't pin it down — never a wrong total.
+ */
+function examMaxMarks(results: ProgramResults | null | undefined, questionCount: number): number | null {
+    const sent = results?.assessment?.maxScore;
+    if (typeof sent === "number" && Number.isFinite(sent) && sent > 0) return sent;
+    if (questionCount <= 0) return null;
+    const rows = (results?.rows ?? []).flatMap(r =>
+        r.attempted && typeof r.score === "number" && typeof r.rightAnswers === "number" && typeof r.wrongAnswers === "number"
+            ? [{ s: r.score, c: r.rightAnswers, w: r.wrongAnswers }]
+            : []);
+    let m: number | null = null;
+    let n = 0;
+    const clean = rows.find(r => r.w === 0 && r.c > 0);
+    if (clean) {
+        m = clean.s / clean.c;
+        const withWrong = rows.find(r => r.w > 0);
+        if (withWrong) n = (withWrong.c * m - withWrong.s) / withWrong.w;
+    } else {
+        search: for (let i = 0; i < rows.length; i++) {
+            for (let j = i + 1; j < rows.length; j++) {
+                const a = rows[i], b = rows[j];
+                const det = b.c * a.w - a.c * b.w;
+                if (det === 0) continue;
+                m = (b.s * a.w - a.s * b.w) / det;
+                n = (a.c * m - a.s) / a.w;
+                break search;
+            }
+        }
+    }
+    if (m === null || !Number.isFinite(m) || m <= 0 || !Number.isFinite(n) || n < -0.005) return null;
+    const mm = m, nn = Math.max(0, n);
+    if (!rows.every(r => Math.abs(r.c * mm - r.w * nn - r.s) <= 0.011)) return null;
+    return Math.round(questionCount * Math.round(mm * 100)) / 100;
+}
 
 const inputClass =
     "w-full px-4 py-2.5 border border-gray-200 rounded-xl text-sm text-gray-900 focus:ring-2 focus:ring-indigo-500 focus:border-transparent outline-none transition-all bg-white disabled:bg-gray-50 disabled:text-gray-500";
@@ -639,7 +676,7 @@ export default function CoordinatorReportsPage() {
     const selectedExam = exams.find(e => e.id === examId) ?? null;
     const summary = results?.summary;
     const questionCount = results?.assessment?.questionCount ?? selectedExam?.questionCount ?? 0;
-    const maxMarks = questionCount * MARKS_PER_CORRECT;
+    const maxMarks = examMaxMarks(results, questionCount);
     const hasSectionAnalysis = sectionStats.some(sec => sec.students > 0);
     const questionStats = results?.questionStats ?? [];
     const hallName = program?.name || code;
@@ -816,15 +853,15 @@ export default function CoordinatorReportsPage() {
                                 <Tile
                                     icon={Award}
                                     label="Highest score"
-                                    value={summary.highestScore === null ? "—" : String(summary.highestScore)}
-                                    hint={maxMarks ? `out of ${maxMarks} marks` : undefined}
+                                    value={formatMarks(summary.highestScore)}
+                                    hint={maxMarks ? `out of ${formatMarks(maxMarks)} marks` : undefined}
                                 />
                                 {summary.lowestScore !== undefined && (
                                     <Tile
                                         icon={TrendingDown}
                                         label="Lowest score"
-                                        value={summary.lowestScore === null ? "—" : String(summary.lowestScore)}
-                                        hint={maxMarks ? `out of ${maxMarks} marks` : undefined}
+                                        value={formatMarks(summary.lowestScore)}
+                                        hint={maxMarks ? `out of ${formatMarks(maxMarks)} marks` : undefined}
                                     />
                                 )}
                                 {summary.passCount !== undefined && (
@@ -952,7 +989,7 @@ export default function CoordinatorReportsPage() {
                                                         </td>
                                                         <td className="px-4 py-2.5"><StatusBadge row={r} /></td>
                                                         <td className="px-4 py-2.5 text-right font-bold text-gray-900 whitespace-nowrap tabular-nums">
-                                                            {r.attempted ? r.score ?? 0 : "—"}
+                                                            {r.attempted ? formatMarks(r.score ?? 0) : "—"}
                                                         </td>
                                                         <td className="px-4 py-2.5 text-right text-gray-700 whitespace-nowrap tabular-nums">
                                                             {r.attempted ? `${r.rightAnswers ?? 0} / ${r.totalQuestions}` : "—"}

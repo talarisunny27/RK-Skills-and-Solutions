@@ -14,7 +14,7 @@ public record ProgramResultRowDTO(
     String email,
     boolean registered,
     boolean attempted,
-    Integer score,
+    Double score,
     Integer rightAnswers,
     Integer wrongAnswers,
     Integer unanswered,

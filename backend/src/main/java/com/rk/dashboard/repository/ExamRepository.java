@@ -14,6 +14,7 @@ import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.LinkedHashMap;
@@ -24,6 +25,10 @@ import java.util.Optional;
 import static com.rk.dashboard.jooq.tables.AssessmentSettings.ASSESSMENT_SETTINGS;
 import static com.rk.dashboard.jooq.tables.Assessments.ASSESSMENTS;
 import static com.rk.dashboard.jooq.tables.AttemptAnswers.ATTEMPT_ANSWERS;
+import static com.rk.dashboard.jooq.tables.ExamScoring.EXAM_SCORING;
+import static com.rk.dashboard.jooq.tables.ProgramRegistrations.PROGRAM_REGISTRATIONS;
+import static com.rk.dashboard.jooq.tables.ProgramStudents.PROGRAM_STUDENTS;
+import static com.rk.dashboard.jooq.tables.ProgramTesters.PROGRAM_TESTERS;
 import static com.rk.dashboard.jooq.tables.QuestionSolutions.QUESTION_SOLUTIONS;
 import static com.rk.dashboard.jooq.tables.Questions.QUESTIONS;
 import static com.rk.dashboard.jooq.tables.UserAttempts.USER_ATTEMPTS;
@@ -159,11 +164,29 @@ public class ExamRepository {
     }
 
     // ── Settings ──────────────────────────────────────────────────────────
+    /**
+     * The stored rules (assessment_settings) and scoring (exam_scoring) of an exam; fields without a stored value
+     * are null. Empty when neither row exists.
+     */
     public Optional<ExamSettingsDTO> findSettings(int assessmentId) {
-        return dsl.selectFrom(ASSESSMENT_SETTINGS)
-                  .where(ASSESSMENT_SETTINGS.ASSESSMENT_ID.eq(assessmentId))
-                  .fetchOptional(r -> new ExamSettingsDTO(r.getCameraProctoring(), r.getFullscreenLockdown(),
-                          r.getMinSecondsPerQuestion(), r.getShowSolutions()));
+        var rules = dsl.selectFrom(ASSESSMENT_SETTINGS)
+                       .where(ASSESSMENT_SETTINGS.ASSESSMENT_ID.eq(assessmentId))
+                       .fetchOptional();
+        var scoring = dsl.selectFrom(EXAM_SCORING)
+                         .where(EXAM_SCORING.ASSESSMENT_ID.eq(assessmentId))
+                         .fetchOptional();
+        if (rules.isEmpty() && scoring.isEmpty()) return Optional.empty();
+        return Optional.of(new ExamSettingsDTO(
+                rules.map(r -> r.getCameraProctoring()).orElse(null),
+                rules.map(r -> r.getFullscreenLockdown()).orElse(null),
+                rules.map(r -> r.getMinSecondsPerQuestion()).orElse(null),
+                rules.map(r -> r.getShowSolutions()).orElse(null),
+                scoring.map(r -> toDouble(r.getMarksPerCorrect())).orElse(null),
+                scoring.map(r -> toDouble(r.getNegativeMarksPerWrong())).orElse(null)));
+    }
+
+    private static Double toDouble(BigDecimal v) {
+        return v == null ? null : v.doubleValue();
     }
 
     @Transactional
@@ -183,6 +206,23 @@ public class ExamRepository {
            .set(ASSESSMENT_SETTINGS.SHOW_SOLUTIONS, s.showSolutions())
            .set(ASSESSMENT_SETTINGS.UPDATED_AT, now)
            .execute();
+        if (s.marksPerCorrect() != null || s.negativeMarksPerWrong() != null) {
+            // Omitted values keep what is stored (or the defaults 10 / 0 for a first scoring row).
+            var stored = dsl.selectFrom(EXAM_SCORING).where(EXAM_SCORING.ASSESSMENT_ID.eq(assessmentId)).fetchOptional();
+            BigDecimal mpc = s.marksPerCorrect() != null ? BigDecimal.valueOf(s.marksPerCorrect())
+                    : stored.map(r -> r.getMarksPerCorrect()).orElse(BigDecimal.TEN);
+            BigDecimal neg = s.negativeMarksPerWrong() != null ? BigDecimal.valueOf(s.negativeMarksPerWrong())
+                    : stored.map(r -> r.getNegativeMarksPerWrong()).orElse(BigDecimal.ZERO);
+            dsl.insertInto(EXAM_SCORING, EXAM_SCORING.ASSESSMENT_ID, EXAM_SCORING.MARKS_PER_CORRECT,
+                            EXAM_SCORING.NEGATIVE_MARKS_PER_WRONG, EXAM_SCORING.UPDATED_AT)
+               .values(assessmentId, mpc, neg, now)
+               .onConflict(EXAM_SCORING.ASSESSMENT_ID)
+               .doUpdate()
+               .set(EXAM_SCORING.MARKS_PER_CORRECT, mpc)
+               .set(EXAM_SCORING.NEGATIVE_MARKS_PER_WRONG, neg)
+               .set(EXAM_SCORING.UPDATED_AT, now)
+               .execute();
+        }
     }
 
     // ── Attempts ──────────────────────────────────────────────────────────
@@ -257,8 +297,9 @@ public class ExamRepository {
 
     // ── Rank analysis ─────────────────────────────────────────────────────
 
-    /** One pool attempt's stored score (no user identity). */
-    public record PoolAttempt(int attemptId, int score) {}
+    /** One pool attempt: its right / wrong counts (the score is computed with the exam's scoring) and the name
+     *  shown in the top 10 (roster name for program exams, account name otherwise; may be null). */
+    public record PoolAttempt(int attemptId, int right, int wrong, String name) {}
 
     /** Correct answers of one pool attempt in one raw section (as stored on the questions), from stored answers. */
     public record PoolSectionRow(int attemptId, String section, int correct) {}
@@ -276,21 +317,49 @@ public class ExamRepository {
      *
      * @param excludeUserId the reporting student, whose own attempt the caller adds
      * @param first         true → each student's first (lowest id) attempt, false → latest (highest id)
+     * @param programCode   program exams: only students registered in it, testers left out, roster names;
+     *                      null → every user's attempts, account names
      */
     @Transactional(propagation = Propagation.NESTED)
-    public RankPool findRankPool(int assessmentId, String excludeUserId, boolean first) {
+    public RankPool findRankPool(int assessmentId, String excludeUserId, boolean first, String programCode) {
         Field<Integer> pick = first ? DSL.min(USER_ATTEMPTS.ID) : DSL.max(USER_ATTEMPTS.ID);
         Condition others = excludeUserId == null ? DSL.trueCondition() : USER_ATTEMPTS.USER_ID.ne(excludeUserId);
+        Condition scope = programCode == null ? DSL.trueCondition()
+                : USER_ATTEMPTS.USER_ID.in(DSL.select(PROGRAM_REGISTRATIONS.USER_ID)
+                        .from(PROGRAM_REGISTRATIONS)
+                        .where(PROGRAM_REGISTRATIONS.PROGRAM_CODE.eq(programCode))
+                        .andNotExists(DSL.selectOne().from(PROGRAM_TESTERS)
+                                .where(PROGRAM_TESTERS.PROGRAM_CODE.eq(PROGRAM_REGISTRATIONS.PROGRAM_CODE))
+                                .and(PROGRAM_TESTERS.ROLL_NUMBER.eq(PROGRAM_REGISTRATIONS.ROLL_NUMBER))));
         Select<Record1<Integer>> chosen = dsl.select(pick)
                 .from(USER_ATTEMPTS)
                 .where(USER_ATTEMPTS.ASSESSMENT_ID.eq(assessmentId))
                 .and(others)
+                .and(scope)
                 .groupBy(USER_ATTEMPTS.USER_ID);
 
-        List<PoolAttempt> attempts = dsl.select(USER_ATTEMPTS.ID, USER_ATTEMPTS.SCORE)
-                .from(USER_ATTEMPTS)
-                .where(USER_ATTEMPTS.ID.in(chosen))
-                .fetch(r -> new PoolAttempt(r.get(USER_ATTEMPTS.ID), r.get(USER_ATTEMPTS.SCORE)));
+        List<PoolAttempt> attempts;
+        if (programCode == null) {
+            attempts = dsl.select(USER_ATTEMPTS.ID, USER_ATTEMPTS.RIGHT_ANSWERS, USER_ATTEMPTS.WRONG_ANSWERS, USERS.NAME)
+                    .from(USER_ATTEMPTS)
+                    .leftJoin(USERS).on(USERS.ID.eq(USER_ATTEMPTS.USER_ID))
+                    .where(USER_ATTEMPTS.ID.in(chosen))
+                    .fetch(r -> new PoolAttempt(r.get(USER_ATTEMPTS.ID), r.get(USER_ATTEMPTS.RIGHT_ANSWERS),
+                            r.get(USER_ATTEMPTS.WRONG_ANSWERS), r.get(USERS.NAME)));
+        } else {
+            attempts = dsl.select(USER_ATTEMPTS.ID, USER_ATTEMPTS.RIGHT_ANSWERS, USER_ATTEMPTS.WRONG_ANSWERS,
+                            PROGRAM_STUDENTS.NAME)
+                    .from(USER_ATTEMPTS)
+                    .leftJoin(PROGRAM_REGISTRATIONS)
+                        .on(PROGRAM_REGISTRATIONS.USER_ID.eq(USER_ATTEMPTS.USER_ID)
+                            .and(PROGRAM_REGISTRATIONS.PROGRAM_CODE.eq(programCode)))
+                    .leftJoin(PROGRAM_STUDENTS)
+                        .on(PROGRAM_STUDENTS.PROGRAM_CODE.eq(PROGRAM_REGISTRATIONS.PROGRAM_CODE)
+                            .and(PROGRAM_STUDENTS.ROLL_NUMBER.eq(PROGRAM_REGISTRATIONS.ROLL_NUMBER)))
+                    .where(USER_ATTEMPTS.ID.in(chosen))
+                    .fetch(r -> new PoolAttempt(r.get(USER_ATTEMPTS.ID), r.get(USER_ATTEMPTS.RIGHT_ANSWERS),
+                            r.get(USER_ATTEMPTS.WRONG_ANSWERS), r.get(PROGRAM_STUDENTS.NAME)));
+        }
 
         Field<String> answer = DSL.upper(DSL.trim(ATTEMPT_ANSWERS.SELECTED_ANSWER));
         Condition correct = answer.in("A", "B", "C", "D")
@@ -305,6 +374,23 @@ public class ExamRepository {
                 .fetch(r -> new PoolSectionRow(r.get(ATTEMPT_ANSWERS.ATTEMPT_ID), r.get(QUESTIONS.SECTION),
                         r.get(correctCount)));
         return new RankPool(attempts, sections);
+    }
+
+    /** The name shown for a user in the top 10: roster name in a program, else the account name; null if none. */
+    public String findDisplayName(String userId, String programCode) {
+        if (userId == null || userId.isBlank()) return null;
+        if (programCode != null) {
+            String name = dsl.select(PROGRAM_STUDENTS.NAME)
+                    .from(PROGRAM_REGISTRATIONS)
+                    .join(PROGRAM_STUDENTS)
+                        .on(PROGRAM_STUDENTS.PROGRAM_CODE.eq(PROGRAM_REGISTRATIONS.PROGRAM_CODE)
+                            .and(PROGRAM_STUDENTS.ROLL_NUMBER.eq(PROGRAM_REGISTRATIONS.ROLL_NUMBER)))
+                    .where(PROGRAM_REGISTRATIONS.PROGRAM_CODE.eq(programCode))
+                    .and(PROGRAM_REGISTRATIONS.USER_ID.eq(userId))
+                    .fetchOne(PROGRAM_STUDENTS.NAME);
+            if (name != null) return name;
+        }
+        return dsl.select(USERS.NAME).from(USERS).where(USERS.ID.eq(userId)).fetchOne(USERS.NAME);
     }
 
     /** TIMESTAMP columns hold the JVM's local time; attach that zone for an unambiguous ISO-8601 instant. */

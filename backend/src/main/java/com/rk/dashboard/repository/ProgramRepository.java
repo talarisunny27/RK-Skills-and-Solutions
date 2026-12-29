@@ -17,9 +17,11 @@ import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.Collection;
 import java.util.LinkedHashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 import static com.rk.dashboard.jooq.tables.Assessments.ASSESSMENTS;
 import static com.rk.dashboard.jooq.tables.AttemptAnswers.ATTEMPT_ANSWERS;
@@ -29,6 +31,7 @@ import static com.rk.dashboard.jooq.tables.ProgramHallAccess.PROGRAM_HALL_ACCESS
 import static com.rk.dashboard.jooq.tables.ProgramRegistrations.PROGRAM_REGISTRATIONS;
 import static com.rk.dashboard.jooq.tables.ProgramStudentAliases.PROGRAM_STUDENT_ALIASES;
 import static com.rk.dashboard.jooq.tables.ProgramStudents.PROGRAM_STUDENTS;
+import static com.rk.dashboard.jooq.tables.ProgramTesters.PROGRAM_TESTERS;
 import static com.rk.dashboard.jooq.tables.Questions.QUESTIONS;
 import static com.rk.dashboard.jooq.tables.UserAttempts.USER_ATTEMPTS;
 
@@ -44,7 +47,7 @@ public class ProgramRepository {
     public record RegistrationRow(String rollNumber, String userId, String enteredName, String registeredAt) {}
 
     /** A program exam (assessment) as needed by the reports. */
-    public record ExamRow(int id, String title, String date, int duration) {}
+    public record ExamRow(int id, String title, String date, int duration, String schedule) {}
 
     /** One attempt of a registered student at a program exam (attemptDate as ISO-8601). */
     public record AttemptRow(int id, String rollNumber, int score, int rightAnswers, int wrongAnswers, String attemptDate) {}
@@ -287,6 +290,26 @@ public class ProgramRepository {
                 PROGRAM_REGISTRATIONS.PROGRAM_CODE.eq(code).and(PROGRAM_REGISTRATIONS.USER_ID.eq(userId)));
     }
 
+    /** True if the user's registered roll in this program has testing access (program_testers). */
+    public boolean isTester(String code, String userId) {
+        if (userId == null || userId.isBlank()) return false;
+        return dsl.fetchExists(DSL.selectOne()
+                .from(PROGRAM_REGISTRATIONS)
+                .join(PROGRAM_TESTERS)
+                    .on(PROGRAM_TESTERS.PROGRAM_CODE.eq(PROGRAM_REGISTRATIONS.PROGRAM_CODE)
+                        .and(PROGRAM_TESTERS.ROLL_NUMBER.eq(PROGRAM_REGISTRATIONS.ROLL_NUMBER)))
+                .where(PROGRAM_REGISTRATIONS.PROGRAM_CODE.eq(code))
+                .and(PROGRAM_REGISTRATIONS.USER_ID.eq(userId)));
+    }
+
+    /** Roll numbers with testing access in this program (left out of reports). */
+    public Set<String> testerRolls(String code) {
+        return new HashSet<>(dsl.select(PROGRAM_TESTERS.ROLL_NUMBER)
+                .from(PROGRAM_TESTERS)
+                .where(PROGRAM_TESTERS.PROGRAM_CODE.eq(code))
+                .fetch(PROGRAM_TESTERS.ROLL_NUMBER));
+    }
+
     /** Inserts a registration; returns 0 if the roll or the user is already registered in this program. */
     @Transactional
     public int insertRegistration(String code, String rollNumber, String userId, String enteredName) {
@@ -464,12 +487,13 @@ public class ProgramRepository {
 
     /** One exam of a program, or empty if the assessment doesn't exist or belongs elsewhere. */
     public Optional<ExamRow> findProgramExam(String code, int assessmentId) {
-        return dsl.select(ASSESSMENTS.ID, ASSESSMENTS.TITLE, ASSESSMENTS.DATE, ASSESSMENTS.DURATION)
+        return dsl.select(ASSESSMENTS.ID, ASSESSMENTS.TITLE, ASSESSMENTS.DATE, ASSESSMENTS.DURATION, ASSESSMENTS.SCHEDULE)
                   .from(ASSESSMENTS)
                   .where(ASSESSMENTS.ID.eq(assessmentId))
                   .and(ASSESSMENTS.COLLEGE.eq(code))
                   .fetchOptional(r -> new ExamRow(r.get(ASSESSMENTS.ID), r.get(ASSESSMENTS.TITLE),
-                          r.get(ASSESSMENTS.DATE), r.get(ASSESSMENTS.DURATION) == null ? 0 : r.get(ASSESSMENTS.DURATION)));
+                          r.get(ASSESSMENTS.DATE), r.get(ASSESSMENTS.DURATION) == null ? 0 : r.get(ASSESSMENTS.DURATION),
+                          r.get(ASSESSMENTS.SCHEDULE)));
     }
 
     /** Attempts at one exam by students registered in the program, oldest (lowest id) first. */

@@ -61,23 +61,30 @@ class ExamServiceTest {
         when(programs.isProgramExamCollege("ALL")).thenReturn(false);
         when(exams.findSettings(anyInt())).thenReturn(Optional.empty());
         when(exams.findQuestionKeys(anyInt())).thenReturn(QUESTIONS);
-        when(exams.findRankPool(anyInt(), any(), anyBoolean())).thenReturn(new ExamRepository.RankPool(List.of(), List.of()));
+        when(exams.findRankPool(anyInt(), any(), anyBoolean(), any())).thenReturn(new ExamRepository.RankPool(List.of(), List.of()));
     }
 
     // ── Settings ──────────────────────────────────────────────────────────
     @Test
     void defaultsHideSolutionsOnlyForProgramExams() {
-        assertEquals(new ExamSettingsDTO(true, true, 5, false), service.getSettings(PROGRAM_EXAM));
-        assertEquals(new ExamSettingsDTO(true, true, 5, true), service.getSettings(OPEN_EXAM));
-        assertEquals(new ExamSettingsDTO(true, true, 5, false), ExamResults.effectiveSettings(null, true));
-        assertEquals(new ExamSettingsDTO(true, true, 5, true), ExamResults.effectiveSettings(null, false));
+        // default scoring: 10 marks per correct answer, no negative marking
+        assertEquals(new ExamSettingsDTO(true, true, 5, false, 10.0, 0.0), service.getSettings(PROGRAM_EXAM));
+        assertEquals(new ExamSettingsDTO(true, true, 5, true, 10.0, 0.0), service.getSettings(OPEN_EXAM));
+        assertEquals(new ExamSettingsDTO(true, true, 5, false, 10.0, 0.0), ExamResults.effectiveSettings(null, true));
+        assertEquals(new ExamSettingsDTO(true, true, 5, true, 10.0, 0.0), ExamResults.effectiveSettings(null, false));
+        assertEquals(Scoring.DEFAULT, ExamResults.scoringOf(ExamResults.effectiveSettings(null, true)));
     }
 
     @Test
     void storedSettingsWin() {
         ExamSettingsDTO stored = new ExamSettingsDTO(false, false, 0, true);
         when(exams.findSettings(PROGRAM_EXAM)).thenReturn(Optional.of(stored));
-        assertEquals(stored, service.getSettings(PROGRAM_EXAM));
+        assertEquals(new ExamSettingsDTO(false, false, 0, true, 10.0, 0.0), service.getSettings(PROGRAM_EXAM));
+
+        ExamSettingsDTO scored = new ExamSettingsDTO(false, true, 0, true, 1.0, 0.25);
+        when(exams.findSettings(PROGRAM_EXAM)).thenReturn(Optional.of(scored));
+        assertEquals(scored, service.getSettings(PROGRAM_EXAM));
+        assertEquals(new Scoring(1, 0.25), ExamResults.scoringOf(scored));
     }
 
     @Test
@@ -108,10 +115,47 @@ class ExamServiceTest {
     void putSavesAndReturnsEffectiveSettings() {
         ExamSettingsDTO wanted = new ExamSettingsDTO(false, true, 0, true);
         when(exams.findSettings(PROGRAM_EXAM)).thenReturn(Optional.of(wanted));   // as stored by the upsert
-        assertEquals(wanted, service.updateSettings(PROGRAM_EXAM, wanted));
+        assertEquals(new ExamSettingsDTO(false, true, 0, true, 10.0, 0.0), service.updateSettings(PROGRAM_EXAM, wanted));
         verify(exams).upsertSettings(PROGRAM_EXAM, wanted);
         service.updateSettings(PROGRAM_EXAM, new ExamSettingsDTO(true, true, 120, false));   // 120 is allowed
         verify(exams).upsertSettings(PROGRAM_EXAM, new ExamSettingsDTO(true, true, 120, false));
+    }
+
+    @Test
+    void putValidatesOptionalScoring() {
+        for (ExamSettingsDTO bad : List.of(
+                new ExamSettingsDTO(false, true, 0, true, 0.0, 0.25),
+                new ExamSettingsDTO(false, true, 0, true, -1.0, 0.0),
+                new ExamSettingsDTO(false, true, 0, true, 101.0, 0.0),
+                new ExamSettingsDTO(false, true, 0, true, 0.333, 0.0),
+                new ExamSettingsDTO(false, true, 0, true, Double.NaN, 0.0),
+                new ExamSettingsDTO(false, true, 0, true, 1.0, -0.25),
+                new ExamSettingsDTO(false, true, 0, true, 1.0, 100.5),
+                new ExamSettingsDTO(false, true, 0, true, 1.0, 0.125),
+                new ExamSettingsDTO(false, true, 0, true, null, Double.POSITIVE_INFINITY))) {
+            ProgramException e = assertThrows(ProgramException.class, () -> service.updateSettings(PROGRAM_EXAM, bad));
+            assertEquals(400, e.getStatus(), bad.toString());
+        }
+        verify(exams, never()).upsertSettings(anyInt(), any());
+
+        ExamSettingsDTO exam155 = new ExamSettingsDTO(false, true, 0, true, 1.0, 0.25);
+        when(exams.findSettings(PROGRAM_EXAM)).thenReturn(Optional.of(exam155));
+        assertEquals(exam155, service.updateSettings(PROGRAM_EXAM, exam155));
+        verify(exams).upsertSettings(PROGRAM_EXAM, exam155);
+        service.updateSettings(PROGRAM_EXAM, new ExamSettingsDTO(false, true, 0, true, null, 0.0));   // one field only
+        verify(exams).upsertSettings(PROGRAM_EXAM, new ExamSettingsDTO(false, true, 0, true, null, 0.0));
+    }
+
+    @Test
+    void scoringRoundsToTwoDecimalsAndCanGoNegative() {
+        Scoring s = new Scoring(1, 0.25);
+        assertEquals(37.75, s.score(40, 9));
+        assertEquals(-2.5, s.score(0, 10));
+        assertEquals(50.0, s.maxScore(50));
+        assertEquals(75.5, s.percentage(37.75, 50));
+        assertEquals(0.66, new Scoring(0.33, 0.33).score(3, 1));   // 0.99 − 0.33
+        assertEquals(0.3, new Scoring(0.1, 0).score(3, 0));        // 0.30000000000000004 without rounding
+        assertEquals(300.0, Scoring.DEFAULT.score(30, 7));
     }
 
     // ── Submit ────────────────────────────────────────────────────────────

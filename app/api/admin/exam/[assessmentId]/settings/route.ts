@@ -3,8 +3,17 @@ import { auth } from "@clerk/nextjs/server";
 import { backendUrl, internalHeaders } from "@/app/lib/server-api";
 import { ID_PARAM_PATTERN, networkError, relayJson } from "@/app/lib/program-access";
 
-// Per-exam rules (camera proctoring, fullscreen lockdown, navigation cooldown, solutions after submit). Admin only.
+// Per-exam rules (camera proctoring, fullscreen lockdown, navigation cooldown, solutions after submit, and v4
+// scoring: marks per correct answer / negative marks per wrong answer). Admin only.
 const LABEL = "admin/exam/settings";
+
+/** Marks: a number with at most 2 decimals in [min, max] (min exclusive when `minExclusive`). */
+function validMarks(value: unknown, min: number, max: number, minExclusive: boolean): value is number {
+    if (typeof value !== "number" || !Number.isFinite(value)) return false;
+    if (minExclusive ? value <= min : value < min) return false;
+    if (value > max) return false;
+    return Math.abs(value * 100 - Math.round(value * 100)) < 1e-6;
+}
 
 async function checkAdmin() {
     const { sessionClaims } = await auth();
@@ -77,11 +86,29 @@ export async function PUT(req: NextRequest, ctx: Ctx) {
             );
         }
 
+        // Scoring is optional: left out = unchanged on the backend.
+        const mpc = body?.marksPerCorrect;
+        if (mpc !== undefined && !validMarks(mpc, 0, 100, true)) {
+            return NextResponse.json(
+                { error: "Marks per correct answer must be more than 0 and at most 100, with up to 2 decimals." },
+                { status: 400 }
+            );
+        }
+        const neg = body?.negativeMarksPerWrong;
+        if (neg !== undefined && !validMarks(neg, 0, 100, false)) {
+            return NextResponse.json(
+                { error: "Negative marks per wrong answer must be from 0 to 100, with up to 2 decimals." },
+                { status: 400 }
+            );
+        }
+
         const payload = {
             cameraProctoring: body.cameraProctoring,
             fullscreenLockdown: body.fullscreenLockdown,
             minSecondsPerQuestion: seconds,
             showSolutions: body.showSolutions,
+            ...(mpc !== undefined ? { marksPerCorrect: mpc } : {}),
+            ...(neg !== undefined ? { negativeMarksPerWrong: neg } : {}),
         };
 
         const res = await fetch(backendUrl(`/api/v1/exam/${encodeURIComponent(id)}/settings`), {

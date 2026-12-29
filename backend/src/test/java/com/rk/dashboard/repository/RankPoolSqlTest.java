@@ -17,12 +17,16 @@ import static org.junit.jupiter.api.Assertions.*;
 class RankPoolSqlTest {
 
     private static List<String> capture(boolean first) {
+        return capture(first, null);
+    }
+
+    private static List<String> capture(boolean first, String programCode) {
         List<String> sql = new ArrayList<>();
         DSLContext dsl = DSL.using(new MockConnection(ctx -> {
             sql.add(ctx.sql().toLowerCase(Locale.ROOT));
             return new MockResult[] { new MockResult(0, DSL.using(SQLDialect.POSTGRES).newResult()) };
         }), SQLDialect.POSTGRES);
-        ExamRepository.RankPool pool = new ExamRepository(dsl).findRankPool(7, "u1", first);
+        ExamRepository.RankPool pool = new ExamRepository(dsl).findRankPool(7, "u1", first, programCode);
         assertTrue(pool.attempts().isEmpty());
         assertTrue(pool.sections().isEmpty());
         return sql;
@@ -42,5 +46,20 @@ class RankPoolSqlTest {
 
         List<String> latest = capture(false);
         assertTrue(latest.stream().allMatch(q -> q.contains("max(") && !q.contains("min(")), latest.toString());
+    }
+
+    @Test
+    void programPoolKeepsRegisteredStudentsLeavesOutTestersAndUsesRosterNames() {
+        List<String> program = capture(true, "ITCA");
+        assertEquals(2, program.size());
+        for (String q : program) {
+            assertTrue(q.contains("program_registrations"), q);
+            assertTrue(q.contains("program_testers") && q.contains("not exists"), q);
+        }
+        assertTrue(program.get(0).contains("program_students"), program.get(0));   // names for the top 10
+
+        List<String> open = capture(false, null);
+        assertTrue(open.stream().noneMatch(q -> q.contains("program_testers")), open.toString());
+        assertTrue(open.get(0).contains("\"users\""), open.get(0));                  // account names
     }
 }

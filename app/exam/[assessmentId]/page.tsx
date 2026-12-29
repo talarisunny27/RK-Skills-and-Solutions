@@ -13,6 +13,10 @@ import {
     QuestionStatus, STATUS_META, countStatuses, PaletteLegend, PaletteGrid, QuestionPaletteSheet,
 } from "./QuestionPalette";
 import RankAnalysisCard, { normalizeRankAnalysis } from "./RankAnalysisCard";
+import {
+    DEFAULT_MARKS_PER_CORRECT, DEFAULT_NEGATIVE_MARKS_PER_WRONG, Scoring,
+    formatMarks, formatSignedMarks, normalizeScoring, scoringRuleText,
+} from "@/app/lib/exam-format";
 
 // Used until /info answers, and whenever it fails or comes from an older backend without settings:
 // the strictest rules, i.e. today's behaviour.
@@ -21,6 +25,8 @@ const STRICT_SETTINGS: ExamSettings = {
     fullscreenLockdown: true,
     minSecondsPerQuestion: 5,
     showSolutions: false,
+    marksPerCorrect: DEFAULT_MARKS_PER_CORRECT,
+    negativeMarksPerWrong: DEFAULT_NEGATIVE_MARKS_PER_WRONG,
 };
 
 function normalizeSettings(raw: any): ExamSettings {
@@ -31,7 +37,20 @@ function normalizeSettings(raw: any): ExamSettings {
         fullscreenLockdown: typeof raw.fullscreenLockdown === "boolean" ? raw.fullscreenLockdown : true,
         minSecondsPerQuestion: Number.isFinite(secs) ? Math.min(120, Math.max(0, Math.round(secs))) : 5,
         showSolutions: raw.showSolutions === true,
+        ...normalizeScoring(raw),
     };
+}
+
+/** The exam hall the student came from (same-origin referrer /programs/{code}), for the "not open yet" screen. */
+function hallFromReferrer(): string | null {
+    if (typeof document === "undefined" || !document.referrer) return null;
+    try {
+        const ref = new URL(document.referrer);
+        if (ref.origin !== window.location.origin) return null;
+        return /^\/programs\/[^/]+\/?$/.test(ref.pathname) ? ref.pathname : null;
+    } catch {
+        return null;
+    }
 }
 
 /** iPhone Safari (and some embedded browsers) can't put a page in fullscreen at all. */
@@ -40,8 +59,6 @@ function fullscreenAvailable(): boolean {
         && document.fullscreenEnabled === true
         && typeof document.documentElement.requestFullscreen === "function";
 }
-
-const MARKS_PER_QUESTION = 10;
 
 function formatTime(secs: number) {
     const m = Math.floor(secs / 60).toString().padStart(2, "0");
@@ -77,6 +94,8 @@ export default function ExamPage() {
     const [questions, setQuestions] = useState<ExamQuestion[]>([]);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState<string | null>(null);
+    // v4: the exam's opening time hasn't come yet (403 EXAM_NOT_OPEN from questions): message to show.
+    const [notOpenMessage, setNotOpenMessage] = useState<string | null>(null);
 
     const [currentIdx, setCurrentIdx] = useState(0);
     const [answers, setAnswers] = useState<Record<number, string>>({});
@@ -106,6 +125,8 @@ export default function ExamPage() {
     const [infoLoaded, setInfoLoaded] = useState(false);
     const [examTitle, setExamTitle] = useState<string | null>(null);
     const [programCode, setProgramCode] = useState<string | null>(null);
+    // v4: staff tester (any time, unlimited attempts) — from /info.
+    const [tester, setTester] = useState(false);
     // True only when fullscreen lockdown is on AND this browser can do fullscreen; decided at start.
     const fullscreenEnforcedRef = useRef(false);
     // Results: "submit" = just submitted here, "saved" = loaded from my-result.
@@ -490,6 +511,13 @@ export default function ExamPage() {
                     if (!r.ok) {
                         // 409 = this one-attempt exam was already submitted: offer the result instead of a dead end.
                         if (r.status === 409) setAlreadySubmitted(data?.error || "You have already submitted this exam.");
+                        // 403 EXAM_NOT_OPEN = before its opening time: a friendly wait screen, not an error.
+                        else if (data?.code === "EXAM_NOT_OPEN") {
+                            setNotOpenMessage(data?.error || "This exam hasn't opened yet.");
+                            const hall = hallFromReferrer();
+                            if (hall) setBackHref(hall);
+                            else setBackHref(prev => (prev === "/assessments" ? "/programs" : prev));
+                        }
                         else setError(data?.error || "Failed to load questions.");
                         setLoading(false);
                         return;
@@ -510,6 +538,7 @@ export default function ExamPage() {
                     setProgramCode(data.programCode);
                     setBackHref(`/programs/${encodeURIComponent(data.programCode)}`);
                 }
+                setTester(data?.tester === true);
                 const rules = data ? normalizeSettings(data.settings) : STRICT_SETTINGS;
                 settingsRef.current = rules;
                 setSettings(rules);
@@ -675,6 +704,38 @@ export default function ExamPage() {
         </div>
     );
 
+    // Before the exam's opening time (403 EXAM_NOT_OPEN): a calm wait screen with a way back to the hall.
+    if (notOpenMessage) return (
+        <div className="fixed inset-0 bg-gray-50 flex items-center justify-center p-4">
+            <div className="bg-white rounded-3xl shadow-xl max-w-sm w-full p-8 text-center space-y-4">
+                <div className="w-14 h-14 bg-amber-100 rounded-2xl flex items-center justify-center mx-auto">
+                    <Clock className="w-7 h-7 text-amber-600" />
+                </div>
+                <h1 className="text-xl font-black text-gray-900">Not open yet</h1>
+                <p className="text-sm font-semibold text-gray-700">{notOpenMessage}</p>
+                <p className="text-xs text-gray-500">
+                    The &quot;Start exam&quot; button appears in the exam hall at the opening time.
+                </p>
+                <div className="flex flex-col gap-3 pt-2">
+                    <button
+                        type="button"
+                        onClick={() => router.push(backHref)}
+                        className="w-full py-3 bg-indigo-600 text-white rounded-xl font-black hover:bg-indigo-700 transition-all shadow-lg shadow-indigo-200"
+                    >
+                        Back to exam hall
+                    </button>
+                    <button
+                        type="button"
+                        onClick={() => window.location.reload()}
+                        className="w-full py-3 border border-gray-200 rounded-xl font-bold text-gray-600 hover:bg-gray-50 transition-all"
+                    >
+                        Check again
+                    </button>
+                </div>
+            </div>
+        </div>
+    );
+
     if (error) return (
         <div className="fixed inset-0 bg-gray-50 flex items-center justify-center">
             <div className="text-center space-y-4">
@@ -749,8 +810,10 @@ export default function ExamPage() {
         `This test has ${questions.length} questions across ${sections.length} section(s).`,
         `Time allowed: ${durationMinutes} minutes. The test auto-submits when time runs out.`,
         "You can submit the test at any time using the Submit button.",
-        ...(programCode ? ["Only one attempt is allowed."] : []),
-        "Each correct answer carries 10 marks. No negative marking.",
+        ...(tester
+            ? ["Staff testing access: you can attempt this exam again."]
+            : programCode ? ["Only one attempt is allowed."] : []),
+        scoringRuleText(settings),
         "Use 'Mark & Next' to flag questions for review. Come back via the Question Palette.",
         "You can change your answer any time before final submission.",
         ...(settings.minSecondsPerQuestion > 0
@@ -1189,7 +1252,7 @@ function pct(n: number, d: number): number {
     return d > 0 ? Math.round((n / d) * 1000) / 10 : 0;
 }
 
-function deriveSections(results: QuestionResult[], questions: ExamQuestion[]): SectionResult[] {
+function deriveSections(results: QuestionResult[], questions: ExamQuestion[], scoring: Scoring): SectionResult[] {
     const byId = new Map(results.map(r => [r.questionId, r]));
     const list = questions.length > 0
         ? questions.map(q => ({ id: q.id, section: q.section }))
@@ -1207,10 +1270,14 @@ function deriveSections(results: QuestionResult[], questions: ExamQuestion[]): S
         }
         row.total += 1;
         if (!r || !r.userAnswer) row.unanswered += 1;
-        else if (r.isCorrect) { row.correct += 1; row.score += MARKS_PER_QUESTION; }
-        else row.wrong += 1;
+        else if (r.isCorrect) { row.correct += 1; row.score += scoring.marksPerCorrect; }
+        else { row.wrong += 1; row.score -= scoring.negativeMarksPerWrong; }
     }
-    return order.map(s => map.get(s)!);
+    // Marks have at most 2 decimals; drop float noise from adding fractions (0.25 + 0.5 + …).
+    return order.map(s => {
+        const row = map.get(s)!;
+        return { ...row, score: Math.round(row.score * 100) / 100 };
+    });
 }
 
 function ExamReport({ result, questions, examTitle, timeTakenSec, answersAvailable, onRefreshRank, backLabel, onBack }: ExamReportProps) {
@@ -1225,9 +1292,36 @@ function ExamReport({ result, questions, examTitle, timeTakenSec, answersAvailab
     const unanswered = typeof result.unanswered === "number" ? result.unanswered : Math.max(0, total - correct - wrong);
     const attempted = correct + wrong;
     const accuracy = attempted > 0 ? `${pct(correct, attempted)}%` : "—";
-    const totalMarks = total * MARKS_PER_QUESTION;
-    const percentValue = pct(correct, total);
-    const percentLabel = result.percentage || `${percentValue}%`;
+    // v4 scoring comes with the result; older backends send none (then +10 per correct, no negatives).
+    const scoring = normalizeScoring(result);
+    const { marksPerCorrect, negativeMarksPerWrong } = scoring;
+    const rawScore = Number(result.score);
+    const score = Number.isFinite(rawScore) ? rawScore : correct * marksPerCorrect - wrong * negativeMarksPerWrong;
+    const maxScore = typeof result.maxScore === "number" && Number.isFinite(result.maxScore) && result.maxScore > 0
+        ? result.maxScore
+        : total * marksPerCorrect;
+    // Score-based (equals the old correct/total for +10 / 0 exams); negative with enough wrong answers.
+    const percentValue = pct(score, maxScore);
+    const percentLabel = typeof result.percentage === "string" && result.percentage.trim()
+        ? result.percentage.trim().replace(/^-/, "\u2212")
+        : `${formatMarks(percentValue)}%`;
+    const breakdown: { key: string; text: string; value: string; color: string }[] = [
+        {
+            key: "correct",
+            text: `${correct} correct × +${formatMarks(marksPerCorrect)}`,
+            value: formatSignedMarks(correct * marksPerCorrect),
+            color: "bg-emerald-50 text-emerald-700",
+        },
+        {
+            key: "wrong",
+            text: negativeMarksPerWrong > 0
+                ? `${wrong} wrong × \u2212${formatMarks(negativeMarksPerWrong)}`
+                : `${wrong} wrong × 0`,
+            value: formatSignedMarks(-wrong * negativeMarksPerWrong),
+            color: "bg-rose-50 text-rose-700",
+        },
+        { key: "unanswered", text: `${unanswered} unanswered × 0`, value: "0", color: "bg-gray-100 text-gray-600" },
+    ];
     const keyHidden = result.showSolutions === false || (results.length > 0 && results.some(r => !r.correctAnswer));
 
     let submittedLabel: string | null = null;
@@ -1238,7 +1332,7 @@ function ExamReport({ result, questions, examTitle, timeTakenSec, answersAvailab
 
     const sectionRows = Array.isArray(result.sections) && result.sections.length > 0
         ? result.sections
-        : deriveSections(results, questions);
+        : deriveSections(results, questions, scoring);
     let strongest: string | null = null;
     let weakest: string | null = null;
     if (answersAvailable && sectionRows.length >= 2) {
@@ -1312,14 +1406,25 @@ function ExamReport({ result, questions, examTitle, timeTakenSec, answersAvailab
                         </div>
                         <div>
                             <p className="text-4xl font-black text-gray-950 tabular-nums">
-                                {result.score}
-                                <span className="text-lg font-bold text-gray-400"> / {totalMarks} marks</span>
+                                {formatMarks(score)}
+                                <span className="text-lg font-bold text-gray-400"> / {formatMarks(maxScore)} marks</span>
                             </p>
                             <p className="mt-1 text-sm font-semibold text-gray-600">
                                 {percentLabel} · {correct} of {total} correct
                             </p>
                         </div>
                     </div>
+
+                    {/* How the score adds up: correct × +marks, wrong × −marks, unanswered 0. */}
+                    <ul aria-label="How your score adds up" className="mt-4 flex flex-wrap gap-2">
+                        {breakdown.map(b => (
+                            <li key={b.key} className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-bold tabular-nums ${b.color}`}>
+                                <span>{b.text}</span>
+                                <span aria-hidden="true">=</span>
+                                <span className="font-black">{b.value}</span>
+                            </li>
+                        ))}
+                    </ul>
 
                     <div className={`mt-6 grid grid-cols-2 gap-3 ${stats.length === 5 ? "sm:grid-cols-5" : "sm:grid-cols-4"}`}>
                         {stats.map(s => (
@@ -1392,7 +1497,7 @@ function ExamReport({ result, questions, examTitle, timeTakenSec, answersAvailab
                                                 <td className="py-3 px-2 text-right tabular-nums font-semibold text-emerald-700">{s.correct}</td>
                                                 <td className="py-3 px-2 text-right tabular-nums font-semibold text-rose-700">{s.wrong}</td>
                                                 <td className="py-3 px-2 text-right tabular-nums text-gray-500">{s.unanswered}</td>
-                                                <td className="py-3 px-2 text-right tabular-nums font-bold text-gray-900">{s.score}</td>
+                                                <td className="py-3 px-2 text-right tabular-nums font-bold text-gray-900">{formatMarks(s.score)}</td>
                                                 <td className="py-3 pl-3">
                                                     <div className="flex items-center gap-2">
                                                         <div className="h-2 w-24 overflow-hidden rounded-full bg-gray-100" aria-hidden="true">

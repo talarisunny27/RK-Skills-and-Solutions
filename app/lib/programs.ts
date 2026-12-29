@@ -27,7 +27,8 @@ export type ProgramErrorCode =
     | "EMAIL_VERIFICATION_REQUIRED" // enter: roll+name OK, but the roster's college email isn't verified on this account
     | "NO_EMAIL_ON_RECORD"          // enter: roster row has no email, student must contact the coordinator
     | "HALL_LOCKED"                 // exam list / info / questions: registered but not inside the hall
-    | "ALREADY_SUBMITTED";          // program exam: one attempt only
+    | "ALREADY_SUBMITTED"           // program exam: one attempt only
+    | "EXAM_NOT_OPEN";              // v4 program exam: info / questions / submit before its opening time
 
 export interface ProgramErrorBody {
     error: string;
@@ -99,7 +100,11 @@ export interface ProgramQuestionStat {
 }
 
 export interface ProgramResults {
-    assessment: { id: number; title: string; date: string | null; duration: number; questionCount: number };
+    assessment: {
+        id: number; title: string; date: string | null; duration: number; questionCount: number;
+        /** v4 (optional): marks the exam is out of (questions × marks per correct answer). */
+        maxScore?: number;
+    };
     summary: {
         rosterSize: number;
         registered: number;

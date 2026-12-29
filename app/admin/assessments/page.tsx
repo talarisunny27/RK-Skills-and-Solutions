@@ -24,6 +24,7 @@ import {
     normalizeAssessmentModule,
 } from "@/app/lib/assessment-modules";
 import type { ProgramAdmin } from "@/app/lib/programs";
+import { normalizeScoring, scoringRuleText } from "@/app/lib/exam-format";
 
 const colleges: CollegeLevel[] = ["KMIT", "CBIT", "MGIT", "ALL"];
 const assessmentTypes = ["ASSESSMENT", "PRACTICE"];
@@ -35,6 +36,30 @@ interface ExamRules {
     fullscreenLockdown: boolean;
     minSecondsPerQuestion: number;
     showSolutions: boolean;
+    /** v4 scoring (older backends: 10 / 0). */
+    marksPerCorrect: number;
+    negativeMarksPerWrong: number;
+}
+
+/** A marks field: up to 3 digits and up to 2 decimals ("1", "0.25", ".5"; a decimal comma is accepted). */
+function parseMarksInput(text: string): number {
+    const t = text.trim().replace(",", ".");
+    return /^(\d{1,3}(\.\d{1,2})?|\.\d{1,2})$/.test(t) ? Number(t) : NaN;
+}
+
+/** Plain ASCII number for an input box: 0.25, 1, 10. */
+function marksInputText(value: number): string {
+    return String(Math.round(value * 100) / 100);
+}
+
+function rulesFromResponse(data: any, fallbackSeconds: number): ExamRules {
+    return {
+        cameraProctoring: data?.cameraProctoring !== false,
+        fullscreenLockdown: data?.fullscreenLockdown !== false,
+        minSecondsPerQuestion: Number.isInteger(data?.minSecondsPerQuestion) ? data.minSecondsPerQuestion : fallbackSeconds,
+        showSolutions: data?.showSolutions === true,
+        ...normalizeScoring(data),
+    };
 }
 
 function RuleToggle({
@@ -77,6 +102,8 @@ function RuleToggle({
 function ExamRulesModal({ assessment, onClose }: { assessment: Assessment; onClose: () => void }) {
     const [rules, setRules] = useState<ExamRules | null>(null);
     const [secondsText, setSecondsText] = useState("");
+    const [mpcText, setMpcText] = useState("");
+    const [negText, setNegText] = useState("");
     const [loading, setLoading] = useState(true);
     const [saving, setSaving] = useState(false);
     const [error, setError] = useState<string | null>(null);
@@ -94,14 +121,11 @@ function ExamRulesModal({ assessment, onClose }: { assessment: Assessment; onClo
                 setError(data?.error || "Failed to load the exam rules.");
                 return;
             }
-            const next: ExamRules = {
-                cameraProctoring: data?.cameraProctoring !== false,
-                fullscreenLockdown: data?.fullscreenLockdown !== false,
-                minSecondsPerQuestion: Number.isInteger(data?.minSecondsPerQuestion) ? data.minSecondsPerQuestion : 5,
-                showSolutions: data?.showSolutions === true,
-            };
+            const next = rulesFromResponse(data, 5);
             setRules(next);
             setSecondsText(String(next.minSecondsPerQuestion));
+            setMpcText(marksInputText(next.marksPerCorrect));
+            setNegText(marksInputText(next.negativeMarksPerWrong));
         } catch (err) {
             console.error(err);
             setError("Network error. Please check your connection and try again.");
@@ -124,6 +148,11 @@ function ExamRulesModal({ assessment, onClose }: { assessment: Assessment; onClo
 
     const seconds = /^\d{1,3}$/.test(secondsText.trim()) ? Number(secondsText.trim()) : NaN;
     const secondsError = !Number.isInteger(seconds) || seconds < 0 || seconds > 120 ? "Enter a whole number from 0 to 120." : null;
+    const mpc = parseMarksInput(mpcText);
+    const mpcError = !(mpc > 0 && mpc <= 100) ? "Enter a number above 0 and up to 100 (at most 2 decimals)." : null;
+    const neg = parseMarksInput(negText);
+    const negError = !(neg >= 0 && neg <= 100) ? "Enter a number from 0 to 100 (at most 2 decimals)." : null;
+    const formInvalid = !!secondsError || !!mpcError || !!negError;
 
     const update = (patch: Partial<ExamRules>) => {
         setSaved(false);
@@ -132,7 +161,7 @@ function ExamRulesModal({ assessment, onClose }: { assessment: Assessment; onClo
 
     const handleSave = async (e: React.FormEvent) => {
         e.preventDefault();
-        if (!rules || secondsError) return;
+        if (!rules || formInvalid) return;
         setSaving(true);
         setError(null);
         setSaved(false);
@@ -140,7 +169,12 @@ function ExamRulesModal({ assessment, onClose }: { assessment: Assessment; onClo
             const res = await fetch(url, {
                 method: "PUT",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ ...rules, minSecondsPerQuestion: seconds }),
+                body: JSON.stringify({
+                    ...rules,
+                    minSecondsPerQuestion: seconds,
+                    marksPerCorrect: mpc,
+                    negativeMarksPerWrong: neg,
+                }),
             });
             const data = await res.json().catch(() => null);
             if (!res.ok) {
@@ -148,14 +182,15 @@ function ExamRulesModal({ assessment, onClose }: { assessment: Assessment; onClo
                 return;
             }
             if (data && typeof data === "object") {
-                const next: ExamRules = {
-                    cameraProctoring: data.cameraProctoring !== false,
-                    fullscreenLockdown: data.fullscreenLockdown !== false,
-                    minSecondsPerQuestion: Number.isInteger(data.minSecondsPerQuestion) ? data.minSecondsPerQuestion : seconds,
-                    showSolutions: data.showSolutions === true,
-                };
+                // Older backends don't echo scoring: keep what was entered.
+                const next = rulesFromResponse(
+                    { marksPerCorrect: mpc, negativeMarksPerWrong: neg, ...data },
+                    seconds
+                );
                 setRules(next);
                 setSecondsText(String(next.minSecondsPerQuestion));
+                setMpcText(marksInputText(next.marksPerCorrect));
+                setNegText(marksInputText(next.negativeMarksPerWrong));
             }
             setSaved(true);
         } catch (err) {
@@ -261,6 +296,58 @@ function ExamRulesModal({ assessment, onClose }: { assessment: Assessment; onClo
                                         {secondsError || "How long a student must stay on a question before moving to another one."}
                                     </p>
                                 </div>
+                                <fieldset className="py-3 space-y-3" aria-describedby="rule-scoring-help">
+                                    <legend className="text-sm font-bold text-gray-800">Scoring</legend>
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                        <div className="space-y-1.5">
+                                            <label htmlFor="rule-mpc" className="text-xs font-bold text-gray-700 block">
+                                                Marks per correct answer
+                                            </label>
+                                            <input
+                                                id="rule-mpc"
+                                                type="text"
+                                                inputMode="decimal"
+                                                autoComplete="off"
+                                                value={mpcText}
+                                                disabled={saving}
+                                                onChange={e => {
+                                                    setSaved(false);
+                                                    setMpcText(e.target.value);
+                                                }}
+                                                aria-invalid={!!mpcError}
+                                                aria-describedby={mpcError ? "rule-mpc-error" : undefined}
+                                                className={`w-32 px-4 py-2.5 border rounded-xl text-sm text-gray-900 focus:ring-2 focus:ring-indigo-500 focus:border-transparent outline-none transition-all ${mpcError ? "border-rose-300" : "border-gray-200"}`}
+                                            />
+                                            {mpcError && <p id="rule-mpc-error" className="text-xs text-rose-600">{mpcError}</p>}
+                                        </div>
+                                        <div className="space-y-1.5">
+                                            <label htmlFor="rule-neg" className="text-xs font-bold text-gray-700 block">
+                                                Negative marks per wrong answer
+                                            </label>
+                                            <input
+                                                id="rule-neg"
+                                                type="text"
+                                                inputMode="decimal"
+                                                autoComplete="off"
+                                                value={negText}
+                                                disabled={saving}
+                                                onChange={e => {
+                                                    setSaved(false);
+                                                    setNegText(e.target.value);
+                                                }}
+                                                aria-invalid={!!negError}
+                                                aria-describedby={negError ? "rule-neg-error" : undefined}
+                                                className={`w-32 px-4 py-2.5 border rounded-xl text-sm text-gray-900 focus:ring-2 focus:ring-indigo-500 focus:border-transparent outline-none transition-all ${negError ? "border-rose-300" : "border-gray-200"}`}
+                                            />
+                                            {negError && <p id="rule-neg-error" className="text-xs text-rose-600">{negError}</p>}
+                                        </div>
+                                    </div>
+                                    <p id="rule-scoring-help" className="text-xs text-gray-500">
+                                        {mpcError || negError
+                                            ? "Unanswered questions always score 0. Use 0 negative marks for no negative marking."
+                                            : `Students see: “${scoringRuleText({ marksPerCorrect: mpc, negativeMarksPerWrong: neg })}”`}
+                                    </p>
+                                </fieldset>
                             </div>
 
                             {error && (
@@ -291,7 +378,7 @@ function ExamRulesModal({ assessment, onClose }: { assessment: Assessment; onClo
                     <button
                         type="submit"
                         form="exam-rules-form"
-                        disabled={saving || loading || !rules || !!secondsError}
+                        disabled={saving || loading || !rules || formInvalid}
                         className="flex items-center gap-2 px-6 py-2.5 text-sm font-bold text-white bg-indigo-600 rounded-xl hover:bg-indigo-700 transition-all shadow-md shadow-indigo-200 focus:outline-none disabled:opacity-60"
                     >
                         {saving && <Loader2 className="w-4 h-4 animate-spin" />}
@@ -529,7 +616,7 @@ export default function AdminAssessments() {
                                         type="button"
                                         onClick={() => setRulesFor(a)}
                                         className="flex items-center gap-1.5 px-2.5 py-2 bg-gray-50 hover:bg-indigo-50 rounded-lg text-xs font-bold text-gray-500 hover:text-indigo-600 transition-all focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
-                                        title="Exam rules: proctoring, lockdown, timing, solutions"
+                                        title="Exam rules: proctoring, lockdown, timing, solutions, scoring"
                                     >
                                         <SlidersHorizontal className="w-4 h-4" aria-hidden="true" />
                                         Exam rules

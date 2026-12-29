@@ -1,11 +1,20 @@
 "use client";
 
-import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
+import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import { useUser } from "@clerk/nextjs";
 import { isClerkAPIResponseError } from "@clerk/nextjs/errors";
 import PortalShell from "@/app/components/PortalShell";
+import {
+    OpeningTime,
+    describeOpening,
+    formatCountdown,
+    formatExamDate,
+    formatOpening,
+    parseOpensAt,
+    scheduleTimeText,
+} from "@/app/lib/exam-format";
 import {
     AlertCircle,
     ArrowLeft,
@@ -47,6 +56,24 @@ function examState(exam: Assessment): ExamState {
     if (exam.status === "Attempted") return "Attempted";
     if (exam.status === "Upcoming") return "Upcoming";
     return "Live";
+}
+
+/** Live countdown on an upcoming exam once it opens within this window. */
+const COUNTDOWN_WINDOW_MS = 12 * 60 * 60 * 1000;
+/** After the opening time, if the server still says "Upcoming" (device clock ahead), ask again this often… */
+const LATE_POLL_MS = 20 * 1000;
+/** …for this long; after that the card just shows the opening time (manual refresh still works). */
+const LATE_POLL_WINDOW_MS = 15 * 60 * 1000;
+/** Longest single timer; far-off openings re-arm in steps (browsers overflow timers past ~24.8 days). */
+const MAX_TIMER_MS = 6 * 60 * 60 * 1000;
+
+/** Card line: "30 Dec 2026 · 3:15 PM" from opensAt; older backends: the date (+ the schedule's start time). */
+function examWhenText(exam: Assessment, opening: OpeningTime | null): string {
+    if (opening) return formatOpening(opening);
+    const day = formatExamDate(exam.date);
+    if (!day) return "Anytime";
+    const time = scheduleTimeText(exam.schedule);
+    return time ? `${day} · ${time}` : day;
 }
 
 const stateStyles: Record<ExamState, { badge: string; icon: React.ReactNode }> = {
@@ -208,9 +235,13 @@ export default function ProgramDetailPage() {
         setHallNotice(notice);
     }, []);
 
-    const loadExams = useCallback(async () => {
-        setExamsLoading(true);
-        setExamsError(null);
+    /** `silent` = background refresh (opening time reached): no skeleton, and a failure keeps the list shown. */
+    const loadExams = useCallback(async (opts?: { silent?: boolean }) => {
+        const silent = opts?.silent === true;
+        if (!silent) {
+            setExamsLoading(true);
+            setExamsError(null);
+        }
         try {
             const res = await fetch(`/api/programs/${encodedCode}/assessments`, { cache: "no-store" });
             if (!res.ok) {
@@ -224,12 +255,63 @@ export default function ProgramDetailPage() {
             }
             const data = await res.json();
             setExams(Array.isArray(data) ? data : []);
+            if (silent) setExamsError(null);
         } catch (err: any) {
-            setExamsError(err?.message || "Failed to load exams.");
+            if (!silent) setExamsError(err?.message || "Failed to load exams.");
         } finally {
-            setExamsLoading(false);
+            if (!silent) setExamsLoading(false);
         }
     }, [encodedCode, closeHallLocally]);
+
+    // Opening times of the exams that aren't open yet.
+    const upcomingOpenings = useMemo(
+        () => exams
+            .filter((e) => examState(e) === "Upcoming")
+            .map((e) => parseOpensAt(e.opensAt))
+            .filter((o): o is OpeningTime => o !== null)
+            .map((o) => o.epochMs),
+        [exams]
+    );
+
+    // Clock for "Opens today at …" and the countdown: every second within the countdown window, else every 30 s.
+    const [now, setNow] = useState(() => Date.now());
+    const countdownActive = upcomingOpenings.some((t) => t - now <= COUNTDOWN_WINDOW_MS && now - t < LATE_POLL_WINDOW_MS);
+    useEffect(() => {
+        if (!hallOpen || upcomingOpenings.length === 0) return;
+        setNow(Date.now());
+        const id = window.setInterval(() => setNow(Date.now()), countdownActive ? 1000 : 30_000);
+        return () => window.clearInterval(id);
+    }, [hallOpen, upcomingOpenings, countdownActive]);
+
+    // When an opening time passes, reload the list quietly so "Start exam" appears without a manual refresh.
+    // If the server still says "Upcoming" (this device's clock runs ahead), ask again every LATE_POLL_MS for a while.
+    useEffect(() => {
+        if (!hallOpen || upcomingOpenings.length === 0) return;
+        let cancelled = false;
+        let timer: number | undefined;
+        const schedule = () => {
+            const t = Date.now();
+            const due = upcomingOpenings.some((o) => o <= t && t - o < LATE_POLL_WINDOW_MS);
+            const future = upcomingOpenings.filter((o) => o > t);
+            let delay: number;
+            if (due) delay = LATE_POLL_MS;
+            else if (future.length > 0) delay = Math.min(Math.min(...future) - t + 1500, MAX_TIMER_MS);
+            else return;
+            timer = window.setTimeout(async () => {
+                if (cancelled) return;
+                const at = Date.now();
+                if (upcomingOpenings.some((o) => o <= at && at - o < LATE_POLL_WINDOW_MS)) {
+                    await loadExams({ silent: true });
+                }
+                if (!cancelled) schedule();
+            }, delay);
+        };
+        schedule();
+        return () => {
+            cancelled = true;
+            window.clearTimeout(timer);
+        };
+    }, [hallOpen, upcomingOpenings, loadExams]);
 
     const loadProgram = useCallback(async () => {
         if (!code) return;
@@ -827,7 +909,7 @@ export default function ProgramDetailPage() {
                     <p className="text-sm text-gray-600 max-w-sm">{examsError}</p>
                     <button
                         type="button"
-                        onClick={loadExams}
+                        onClick={() => loadExams()}
                         className="px-6 py-2 bg-indigo-600 text-white rounded-xl font-bold hover:bg-indigo-700 transition-all"
                     >
                         Try Again
@@ -846,6 +928,9 @@ export default function ProgramDetailPage() {
                     {exams.map((exam) => {
                         const state = examState(exam);
                         const style = stateStyles[state];
+                        const opening = parseOpensAt(exam.opensAt);
+                        const msToOpen = opening ? opening.epochMs - now : null;
+                        const legacyDay = formatExamDate(exam.date);
                         return (
                             <div
                                 key={exam.id}
@@ -867,7 +952,7 @@ export default function ProgramDetailPage() {
                                 <div className="mt-4 flex flex-wrap gap-x-4 gap-y-1 text-sm text-gray-600">
                                     <span className="inline-flex items-center gap-1.5">
                                         <CalendarDays className="w-4 h-4 text-gray-400" />
-                                        {exam.date || "Anytime"}
+                                        {examWhenText(exam, opening)}
                                     </span>
                                     <span className="inline-flex items-center gap-1.5">
                                         <Clock className="w-4 h-4 text-gray-400" />
@@ -884,24 +969,51 @@ export default function ProgramDetailPage() {
                                             Start exam
                                         </Link>
                                     ) : state === "Upcoming" ? (
-                                        <p className="flex items-center justify-center gap-2 rounded-2xl bg-gray-50 px-4 py-3 text-sm font-semibold text-gray-500">
-                                            <Lock className="w-4 h-4" />
-                                            {exam.date ? `Opens on ${exam.date}` : "Not open yet"}
-                                        </p>
+                                        <div className="rounded-2xl bg-gray-50 px-4 py-3 text-center">
+                                            <p className="flex items-center justify-center gap-2 text-sm font-semibold text-gray-600">
+                                                <Lock className="w-4 h-4 flex-shrink-0" />
+                                                {opening
+                                                    ? `Opens ${describeOpening(opening, now)}`
+                                                    : legacyDay ? `Opens on ${legacyDay}` : "Not open yet"}
+                                            </p>
+                                            {msToOpen !== null && msToOpen > 0 && msToOpen <= COUNTDOWN_WINDOW_MS && (
+                                                <p className="mt-1 text-sm font-black tabular-nums text-blue-700">
+                                                    Starts in {formatCountdown(msToOpen)}
+                                                </p>
+                                            )}
+                                            {msToOpen !== null && msToOpen <= 0 && -msToOpen < LATE_POLL_WINDOW_MS && (
+                                                <p className="mt-1 inline-flex items-center gap-1.5 text-xs font-semibold text-blue-700" role="status">
+                                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                                    Opening now…
+                                                </p>
+                                            )}
+                                        </div>
                                     ) : (
                                         <div className="space-y-2">
                                             <p className="flex items-center justify-center gap-2 rounded-2xl bg-emerald-50 px-4 py-2 text-sm font-semibold text-emerald-700">
                                                 <CheckCircle2 className="w-4 h-4" />
                                                 Submitted
                                             </p>
-                                            <Link
-                                                href={`/exam/${exam.id}?view=result`}
-                                                aria-label={`View your result for ${exam.title}`}
-                                                className="flex w-full items-center justify-center gap-2 rounded-2xl border border-emerald-200 bg-white px-4 py-3 text-sm font-black text-emerald-700 shadow-sm transition-all hover:bg-emerald-50"
-                                            >
-                                                <ChartColumn className="w-4 h-4" />
-                                                View result
-                                            </Link>
+                                            <div className="flex flex-wrap gap-2">
+                                                <Link
+                                                    href={`/exam/${exam.id}?view=result`}
+                                                    aria-label={`View your result for ${exam.title}`}
+                                                    className="flex flex-1 basis-36 items-center justify-center gap-2 whitespace-nowrap rounded-2xl border border-emerald-200 bg-white px-4 py-3 text-sm font-black text-emerald-700 shadow-sm transition-all hover:bg-emerald-50"
+                                                >
+                                                    <ChartColumn className="w-4 h-4" />
+                                                    View result
+                                                </Link>
+                                                {exam.canReattempt && (
+                                                    <Link
+                                                        href={`/exam/${exam.id}`}
+                                                        aria-label={`Attempt ${exam.title} again`}
+                                                        className="flex flex-1 basis-36 items-center justify-center gap-2 whitespace-nowrap rounded-2xl bg-gray-950 px-4 py-3 text-sm font-black text-white shadow-sm transition-all hover:bg-black hover:shadow-lg"
+                                                    >
+                                                        <RotateCw className="w-4 h-4" />
+                                                        Attempt again
+                                                    </Link>
+                                                )}
+                                            </div>
                                         </div>
                                     )}
                                 </div>

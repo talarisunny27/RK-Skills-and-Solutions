@@ -5,7 +5,6 @@ import com.rk.dashboard.model.MyExamResultDTO;
 import com.rk.dashboard.model.QuestionKey;
 import com.rk.dashboard.model.QuestionRow;
 import com.rk.dashboard.model.RankAnalysisDTO;
-import com.rk.dashboard.model.SectionResultDTO;
 import com.rk.dashboard.model.SubmitAttemptRequest;
 import com.rk.dashboard.model.SubmitAttemptResponse;
 import com.rk.dashboard.repository.ExamRepository;
@@ -60,9 +59,10 @@ public class ExamService {
     // ══ Submit ════════════════════════════════════════════════════════════
 
     /**
-     * Gates (program exams: registration and one attempt), scores, saves the attempt and one attempt_answers row
-     * per question in one transaction. The response shows the answer key / solutions only if showSolutions;
-     * the rank analysis (no answers) is always included, or null if it couldn't be computed.
+     * Gates (program exams: registration, opening time and one attempt — testers skip the last two), scores with
+     * the exam's scoring, saves the attempt and one attempt_answers row per question in one transaction. The
+     * response shows the answer key / solutions only if showSolutions; the rank analysis (no answers) is always
+     * included, or null if it couldn't be computed.
      */
     @Transactional
     public SubmitAttemptResponse submit(int assessmentId, SubmitAttemptRequest req) {
@@ -70,64 +70,76 @@ public class ExamService {
         if (userId == null || userId.isBlank()) throw new ProgramException(401, "Sign in to submit.");
         String programCode = programService.assertCanSubmit(assessmentId, userId);
         boolean programExam = programCode != null;
+        boolean tester = programExam && programService.isTester(programCode, userId);
 
         // Serialises concurrent submits by this user; then re-check the one-attempt rule.
         examRepository.ensureUserAndLock(userId);
-        if (programExam && examRepository.hasAttempt(userId, assessmentId)) throw ProgramService.alreadySubmitted();
+        if (programExam && !tester && examRepository.hasAttempt(userId, assessmentId)) {
+            throw ProgramService.alreadySubmitted();
+        }
 
+        ExamSettingsDTO settings = settings(assessmentId, programExam);
         List<QuestionKey> questions = examRepository.findQuestionKeys(assessmentId);
         Map<Integer, String> answers = ExamResults.answersPerQuestion(questions, req.answers());
-        ExamResults.Graded graded = ExamResults.grade(questions, answers);
-        AttemptRecord attempt = examRepository.insertAttempt(userId, assessmentId, graded.score(), graded.right(),
-                graded.wrong());
+        ExamResults.Graded graded = ExamResults.grade(questions, answers, ExamResults.scoringOf(settings));
+        // The integer column keeps the rounded score for older screens; every result screen recomputes it exactly.
+        AttemptRecord attempt = examRepository.insertAttempt(userId, assessmentId, (int) Math.round(graded.score()),
+                graded.right(), graded.wrong());
         examRepository.insertAttemptAnswers(attempt.id(), answers);
 
-        boolean show = showSolutions(assessmentId, programExam);
-        RankAnalysisDTO rank = rankAnalysis(assessmentId, userId, programExam, questions, graded.score(),
-                graded.sections(), answersAvailable(questions, answers));
+        boolean show = settings.showSolutions();
+        RankAnalysisDTO rank = rankAnalysis(assessmentId, userId, programCode, questions, graded, attempt.id(),
+                answersAvailable(questions, answers));
         return response(graded, attempt.id(), attempt.attemptDate(), show, rank);
     }
 
     // ══ My result ═════════════════════════════════════════════════════════
 
     /**
-     * The user's attempt: program exams → the FIRST attempt (the one reports count), others → the latest.
-     * No hall/registration gate. 404 if there is none.
+     * The user's attempt: program exams → the FIRST attempt (the one reports count; testers → their latest),
+     * others → the latest. No hall/registration gate. 404 if there is none.
      */
     public MyExamResultDTO myResult(int assessmentId, String userId) {
         ExamBasics exam = requireExam(assessmentId);
         boolean programExam = programService.isProgramExamCollege(exam.college());
-        AttemptRecord attempt = examRepository.findAttempt(userId, assessmentId, programExam)
+        String programCode = programExam ? exam.college() : null;
+        boolean tester = programExam && programService.isTester(programCode, userId);
+        AttemptRecord attempt = examRepository.findAttempt(userId, assessmentId, programExam && !tester)
                 .orElseThrow(() -> new ProgramException(404, NOT_SUBMITTED));
+        ExamSettingsDTO settings = settings(assessmentId, programExam);
+        Scoring scoring = ExamResults.scoringOf(settings);
         List<QuestionKey> questions = examRepository.findQuestionKeys(assessmentId);
         Map<Integer, String> stored = examRepository.findAttemptAnswers(attempt.id());
         boolean available = answersAvailable(questions, stored);
 
         ExamResults.Graded graded = available
-                ? ExamResults.grade(questions, stored)
-                : ExamResults.ungraded(questions, attempt.rightAnswers(), attempt.wrongAnswers());
-        int score = available ? graded.score() : attempt.score();
-        boolean show = showSolutions(assessmentId, programExam);
-        RankAnalysisDTO rank = rankAnalysis(assessmentId, userId, programExam, questions, score, graded.sections(),
+                ? ExamResults.grade(questions, stored, scoring)
+                : ExamResults.ungraded(questions, attempt.rightAnswers(), attempt.wrongAnswers(), scoring);
+        boolean show = settings.showSolutions();
+        RankAnalysisDTO rank = rankAnalysis(assessmentId, userId, programCode, questions, graded, attempt.id(),
                 available);
-        return new MyExamResultDTO(score, graded.right(), graded.wrong(), graded.total(),
-                ExamResults.percentageText(graded.right(), graded.total()),
+        return new MyExamResultDTO(graded.score(), graded.right(), graded.wrong(), graded.total(),
+                ExamResults.percentageText(graded.score(), graded.maxScore()),
                 ExamResults.visibleResults(graded.results(), show), attempt.id(), attempt.attemptDate(),
                 graded.unanswered(), show, graded.sections(),
-                examRepository.getQuestionsForExam(assessmentId), available, rank);
+                examRepository.getQuestionsForExam(assessmentId), available, rank,
+                graded.maxScore(), scoring.marksPerCorrect(), scoring.negativeMarksPerWrong());
     }
 
     // ══ Rank analysis ═════════════════════════════════════════════════════
 
     /**
-     * Live rank of the reported attempt among one attempt per student (program exams: first, others: latest);
-     * the reporting student's own entry is the reported attempt. Never throws: on failure logs and returns null.
+     * Live rank of the reported attempt among one attempt per student (program exams: registered non-tester
+     * students' first attempts; others: everyone's latest); the reporting student's own entry is the reported
+     * attempt. Never throws: on failure logs and returns null.
      */
-    RankAnalysisDTO rankAnalysis(int assessmentId, String userId, boolean programExam, List<QuestionKey> questions,
-                                 int yourScore, List<SectionResultDTO> yourSections, boolean yourAnswersAvailable) {
+    RankAnalysisDTO rankAnalysis(int assessmentId, String userId, String programCode, List<QuestionKey> questions,
+                                 ExamResults.Graded yours, int yourAttemptId, boolean yourAnswersAvailable) {
         try {
-            return RankAnalysis.compute(questions, yourScore, yourSections, yourAnswersAvailable,
-                    examRepository.findRankPool(assessmentId, userId, programExam));
+            RankAnalysis.You you = new RankAnalysis.You(yourAttemptId, yours.score(),
+                    examRepository.findDisplayName(userId, programCode));
+            return RankAnalysis.compute(questions, yours.scoring(), you, yours.sections(), yourAnswersAvailable,
+                    examRepository.findRankPool(assessmentId, userId, programCode != null, programCode));
         } catch (RuntimeException e) {
             log.warn("Rank analysis failed for assessment {}", assessmentId, e);
             return null;
@@ -143,13 +155,14 @@ public class ExamService {
     static SubmitAttemptResponse response(ExamResults.Graded g, int attemptId, String submittedAt, boolean show,
                                           RankAnalysisDTO rankAnalysis) {
         return new SubmitAttemptResponse(g.score(), g.right(), g.wrong(), g.total(),
-                ExamResults.percentageText(g.right(), g.total()), ExamResults.visibleResults(g.results(), show),
-                attemptId, submittedAt, g.unanswered(), show, g.sections(), rankAnalysis);
+                ExamResults.percentageText(g.score(), g.maxScore()), ExamResults.visibleResults(g.results(), show),
+                attemptId, submittedAt, g.unanswered(), show, g.sections(), rankAnalysis,
+                g.maxScore(), g.scoring().marksPerCorrect(), g.scoring().negativeMarksPerWrong());
     }
 
-    private boolean showSolutions(int assessmentId, boolean programExam) {
-        return ExamResults.effectiveSettings(examRepository.findSettings(assessmentId).orElse(null), programExam)
-                .showSolutions();
+    /** Effective settings (rules + scoring) of an exam. */
+    private ExamSettingsDTO settings(int assessmentId, boolean programExam) {
+        return ExamResults.effectiveSettings(examRepository.findSettings(assessmentId).orElse(null), programExam);
     }
 
     private ExamBasics requireExam(int assessmentId) {

@@ -1,6 +1,6 @@
 package com.rk.dashboard.controller;
 
-import com.rk.dashboard.model.AssessmentDTO;
+import com.rk.dashboard.model.ProgramAssessmentDTO;
 import com.rk.dashboard.model.ProgramAdminDTO;
 import com.rk.dashboard.model.ProgramCoordinatorDTO;
 import com.rk.dashboard.model.ProgramCoordinatorRequest;
@@ -70,7 +70,7 @@ public class ProgramController {
     }
 
     @GetMapping("/{code}/assessments/{userId}")
-    public List<AssessmentDTO> getProgramAssessments(@PathVariable String code, @PathVariable String userId) {
+    public List<ProgramAssessmentDTO> getProgramAssessments(@PathVariable String code, @PathVariable String userId) {
         return programService.getProgramAssessments(code, userId);
     }
 

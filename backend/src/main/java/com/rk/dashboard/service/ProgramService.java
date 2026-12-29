@@ -2,6 +2,7 @@ package com.rk.dashboard.service;
 
 import com.rk.dashboard.model.AssessmentDTO;
 import com.rk.dashboard.model.ExamInfoDTO;
+import com.rk.dashboard.model.ProgramAssessmentDTO;
 import com.rk.dashboard.model.ProgramAdminDTO;
 import com.rk.dashboard.model.ProgramCoordinatorDTO;
 import com.rk.dashboard.model.ProgramExamDTO;
@@ -37,10 +38,9 @@ import org.springframework.stereotype.Service;
 import org.springframework.web.multipart.MultipartFile;
 
 import java.io.InputStream;
-import java.time.LocalDate;
+import java.time.Clock;
 import java.time.OffsetDateTime;
-import java.time.format.DateTimeFormatter;
-import java.time.format.DateTimeParseException;
+import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashSet;
@@ -80,7 +80,6 @@ public class ProgramService {
     static final String INVALID_EMAIL_MESSAGE = "Enter a valid email address.";
     static final String EXAM_NOT_IN_PROGRAM = "Exam not found in this program.";
     static final String NO_REGISTRATION_FOR_ROLL = "No registration found for this roll number.";
-    static final DateTimeFormatter EXAM_OPENS_FORMAT = DateTimeFormatter.ofPattern("d MMM yyyy", Locale.ENGLISH);
 
     static final Pattern EMAIL_PATTERN = Pattern.compile("^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$");
     /** At most this many emails are looked up per coordinator request. */
@@ -102,6 +101,8 @@ public class ProgramService {
     private final ProgramRepository programRepository;
     private final AssessmentRepository assessmentRepository;
     private final ExamRepository examRepository;
+    /** India time; replaced in tests. */
+    Clock clock = Clock.system(ExamSchedule.ZONE);
 
     public ProgramService(ProgramRepository programRepository,
                           AssessmentRepository assessmentRepository,
@@ -217,14 +218,26 @@ public class ProgramService {
                 .orElse(ProgramStatusDTO.notRegistered(program.code()));
     }
 
-    /** Exams of one program for a registered student, with per-user status. */
-    public List<AssessmentDTO> getProgramAssessments(String rawCode, String userId) {
+    /**
+     * Exams of one program for a registered student, with per-user status: "Upcoming" until the exam opens (date +
+     * start time, India time; never for testers), "Attempted" once submitted, else "Not Attempted".
+     */
+    public List<ProgramAssessmentDTO> getProgramAssessments(String rawCode, String userId) {
         ProgramRow program = requireActiveProgram(rawCode);
         if (!programRepository.isRegistered(program.code(), userId)) {
             throw new ProgramException(403, "Register for " + program.name() + " to see its exams.");
         }
         if (!programRepository.isHallOpen(program.code(), userId)) throw hallLocked();
-        return assessmentRepository.getAssessmentsForUserInCollege(userId, program.code());
+        boolean tester = programRepository.isTester(program.code(), userId);
+        ZonedDateTime now = ZonedDateTime.now(clock);
+        return assessmentRepository.getAssessmentsForUserInCollege(userId, program.code()).stream()
+                .map(a -> {
+                    String status = "Attempted".equals(a.status()) ? "Attempted"
+                            : !tester && !ExamSchedule.isOpen(a.date(), a.schedule(), now) ? "Upcoming"
+                            : "Not Attempted";
+                    return ProgramAssessmentDTO.of(a, status, ExamSchedule.opensAtIso(a.date(), a.schedule()), tester);
+                })
+                .toList();
     }
 
     // ══ Exam access ═══════════════════════════════════════════════════════
@@ -250,18 +263,25 @@ public class ProgramService {
         if (exam.isEmpty()) return Optional.empty();
         ExamBasics e = exam.get();
         String programCode = assertProgramGate(e.college(), userId);
+        boolean tester = false;
+        String opensAt = null;
         if (programCode == null) {
             ExamRepository.checkCollegeAccess(e.college(), college);
         } else {
             if (!programRepository.isHallOpen(programCode, userId)) throw hallLocked();
-            boolean attempted = examRepository.hasAttempt(userId, assessmentId);
-            if (questions && attempted) throw alreadySubmitted();
-            // Someone who already submitted may still open the exam info (their result flow); others wait for the date.
-            if (!attempted) assertExamDateReached(programCode, assessmentId);
+            tester = programRepository.isTester(programCode, userId);
+            ExamRow row = programRepository.findProgramExam(programCode, assessmentId).orElse(null);
+            opensAt = row == null ? null : ExamSchedule.opensAtIso(row.date(), row.schedule());
+            if (!tester) {
+                boolean attempted = examRepository.hasAttempt(userId, assessmentId);
+                if (questions && attempted) throw alreadySubmitted();
+                // Someone who already submitted may still open the exam info (their result flow); others wait.
+                if (!attempted) assertExamOpen(row);
+            }
         }
         ExamSettingsDTO settings = ExamResults.effectiveSettings(
                 examRepository.findSettings(assessmentId).orElse(null), programCode != null);
-        return Optional.of(new ExamInfoDTO(e.id(), e.title(), e.duration(), programCode, settings));
+        return Optional.of(new ExamInfoDTO(e.id(), e.title(), e.duration(), programCode, settings, tester, opensAt));
     }
 
     /** True if an exam with this target college belongs to a program (active or not). */
@@ -271,46 +291,37 @@ public class ProgramService {
 
     /**
      * Access check for submitting: program exams require a registration (NOT an open hall), allow one
-     * attempt and can't be submitted before their date; non-program submissions are unchanged.
-     * Returns the program code, or null for non-program exams.
+     * attempt and can't be submitted before they open — except for testers, who may submit any time and again;
+     * non-program submissions are unchanged. Returns the program code, or null for non-program exams.
      */
     public String assertCanSubmit(int assessmentId, String userId) {
         Optional<ExamBasics> exam = examRepository.findExamBasics(assessmentId);
         if (exam.isEmpty()) return null;
         String programCode = assertProgramGate(exam.get().college(), userId);
-        if (programCode != null) {
+        if (programCode != null && !programRepository.isTester(programCode, userId)) {
             if (examRepository.hasAttempt(userId, assessmentId)) throw alreadySubmitted();
-            assertExamDateReached(programCode, assessmentId);
+            assertExamOpen(programRepository.findProgramExam(programCode, assessmentId).orElse(null));
         }
         return programCode;
     }
 
+    /** True if the user has testing access to the program (any time, attempts again, left out of reports). */
+    public boolean isTester(String programCode, String userId) {
+        return programCode != null && programRepository.isTester(programCode, userId);
+    }
+
     /**
-     * A program exam opens on its date (India time): before that day there is no info, questions or submit, so
-     * moving an exam's date forward closes it everywhere, not only on the hall card (which shows "Upcoming").
-     * A blank date, or one not written as yyyy-MM-dd, doesn't gate.
+     * A program exam opens at its date + start time (India time; see {@link ExamSchedule}): before that there is no
+     * info, questions or submit, so a later date or time closes it everywhere, not only on the hall card (which
+     * shows "Upcoming"). No row or a blank / non-ISO date doesn't gate.
      */
-    void assertExamDateReached(String programCode, int assessmentId) {
-        LocalDate opens = programRepository.findProgramExam(programCode, assessmentId)
-                .map(ExamRow::date)
-                .map(ProgramService::parseExamDate)
-                .orElse(null);
-        if (opens != null && opens.isAfter(LocalDate.now(ProgramReports.REPORT_ZONE))) throw examNotOpen(opens);
-    }
-
-    /** The exam date as a day, or null when blank or not yyyy-MM-dd. */
-    static LocalDate parseExamDate(String date) {
-        if (isBlank(date)) return null;
-        try {
-            return LocalDate.parse(date.trim());
-        } catch (DateTimeParseException e) {
-            return null;
+    void assertExamOpen(ExamRow exam) {
+        if (exam == null) return;
+        ZonedDateTime now = ZonedDateTime.now(clock);
+        if (!ExamSchedule.isOpen(exam.date(), exam.schedule(), now)) {
+            throw new ProgramException(403, ExamSchedule.notOpenMessage(exam.date(), exam.schedule(), now),
+                    ProgramException.EXAM_NOT_OPEN);
         }
-    }
-
-    static ProgramException examNotOpen(LocalDate opens) {
-        return new ProgramException(403, "This exam opens on " + opens.format(EXAM_OPENS_FORMAT) + ".",
-                ProgramException.EXAM_NOT_OPEN);
     }
 
     /** If the exam belongs to a program (active or not), requires a registration. Returns the program code or null. */
@@ -466,7 +477,9 @@ public class ProgramService {
 
     public ReportFile studentsReport(String rawCode) {
         ProgramRow program = requireProgram(rawCode);
-        byte[] bytes = ProgramReports.studentsWorkbook(programRepository.listRosterWithStatus(program.code()));
+        Set<String> testers = programRepository.testerRolls(program.code());
+        byte[] bytes = ProgramReports.studentsWorkbook(programRepository.listRosterWithStatus(program.code()).stream()
+                .filter(r -> !testers.contains(r.rollNumber())).toList());
         return new ReportFile(program.code() + "-students.xlsx", bytes);
     }
 
@@ -476,17 +489,26 @@ public class ProgramService {
                 .orElseThrow(() -> new ProgramException(404, EXAM_NOT_IN_PROGRAM));
         List<QuestionKey> questions = examRepository.findQuestionKeys(exam.id());
         int totalQuestions = questions.size();
-        Set<String> registered = programRepository.registeredRolls(code);
-        List<AttemptRow> attempts = programRepository.listAttemptsOfRegistered(code, exam.id());
+        Scoring scoring = ExamResults.scoringOf(
+                ExamResults.effectiveSettings(examRepository.findSettings(exam.id()).orElse(null), true));
+        // Testers (staff checking the exam) are left out of every count, row and statistic.
+        Set<String> testers = programRepository.testerRolls(code);
+        Set<String> registered = new HashSet<>(programRepository.registeredRolls(code));
+        registered.removeAll(testers);
+        List<AttemptRow> attempts = programRepository.listAttemptsOfRegistered(code, exam.id()).stream()
+                .filter(a -> !testers.contains(a.rollNumber())).toList();
         Map<String, AttemptRow> first = ProgramReports.firstAttempts(attempts, registered);
         Map<Integer, Map<Integer, String>> answers = programRepository.findAnswersForAttempts(
                 first.values().stream().map(AttemptRow::id).toList());
-        List<ProgramResultRowDTO> rows = ProgramReports.buildRows(programRepository.listRoster(code), registered,
-                attempts, totalQuestions, questions, answers);
+        List<ProgramStudentRow> roster = programRepository.listRoster(code).stream()
+                .filter(r -> !testers.contains(r.rollNumber())).toList();
+        List<ProgramResultRowDTO> rows = ProgramReports.buildRows(roster, registered,
+                attempts, totalQuestions, questions, answers, scoring);
         List<Map<Integer, String>> answerSets = first.values().stream()
                 .map(a -> answers.get(a.id())).filter(m -> m != null && !m.isEmpty()).toList();
         return new ProgramResultsDTO(
-                new ProgramResultsDTO.Assessment(exam.id(), exam.title(), exam.date(), exam.duration(), totalQuestions),
+                new ProgramResultsDTO.Assessment(exam.id(), exam.title(), exam.date(), exam.duration(), totalQuestions,
+                        scoring.maxScore(totalQuestions), scoring.marksPerCorrect(), scoring.negativeMarksPerWrong()),
                 ProgramReports.summarize(rows), rows, ExamResults.sectionNames(questions),
                 ProgramReports.questionStats(questions, answerSets));
     }

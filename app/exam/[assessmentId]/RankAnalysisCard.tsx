@@ -1,12 +1,15 @@
 "use client";
 
 import { useState } from "react";
-import { RankAnalysis, RankSectionComparison } from "@/app/lib/types";
-import { Medal, RefreshCw, Users } from "lucide-react";
+import { RankAnalysis, RankSectionComparison, TopStudent } from "@/app/lib/types";
+import { formatMarks } from "@/app/lib/exam-format";
+import { Crown, Medal, RefreshCw, Users } from "lucide-react";
 
 function num(v: unknown): number | null {
     return typeof v === "number" && Number.isFinite(v) ? v : null;
 }
+
+const MAX_TOP_STUDENTS = 10;
 
 /** Accepts only a usable rankAnalysis object; anything else (null, old backend, bad data) hides the card. */
 export function normalizeRankAnalysis(raw: unknown): RankAnalysis | null {
@@ -29,6 +32,18 @@ export function normalizeRankAnalysis(raw: unknown): RankAnalysis | null {
             }];
         })
         : [];
+    // v4: live top-10 leaderboard; older backends send none (the list is hidden).
+    const topStudents: TopStudent[] = Array.isArray(r.topStudents)
+        ? (r.topStudents as unknown[]).flatMap(t => {
+            if (!t || typeof t !== "object") return [];
+            const o = t as Record<string, unknown>;
+            const place = num(o.rank);
+            const score = num(o.score);
+            if (place === null || place < 1 || score === null) return [];
+            const name = typeof o.name === "string" && o.name.trim() ? o.name.trim() : "Student";
+            return [{ rank: place, name, score, you: o.you === true }];
+        }).slice(0, MAX_TOP_STUDENTS)
+        : [];
     return {
         rank,
         totalAttempted,
@@ -39,10 +54,11 @@ export function normalizeRankAnalysis(raw: unknown): RankAnalysis | null {
         averageScore: num(r.averageScore) ?? 0,
         averagePercentage: num(r.averagePercentage) ?? 0,
         sections,
+        topStudents,
     };
 }
 
-/** One decimal at most, no trailing ".0". */
+/** One decimal at most, no trailing ".0" (percentiles, averages of counts). */
 function fmt(n: number): string {
     return String(Math.round(n * 10) / 10);
 }
@@ -57,8 +73,8 @@ const SERIES = [
     { key: "top", label: "Topper", bar: "bg-emerald-500", text: "text-emerald-700" },
 ] as const;
 
-function BarRow({ label, value, max, suffix, bar, text, thick = false }: {
-    label: string; value: number; max: number; suffix: string; bar: string; text: string; thick?: boolean;
+function BarRow({ label, value, max, display, bar, text, thick = false }: {
+    label: string; value: number; max: number; display: string; bar: string; text: string; thick?: boolean;
 }) {
     return (
         <li className="grid grid-cols-[4.5rem_1fr_auto] items-center gap-3">
@@ -66,10 +82,33 @@ function BarRow({ label, value, max, suffix, bar, text, thick = false }: {
             <div className={`${thick ? "h-3" : "h-2.5"} overflow-hidden rounded-full bg-gray-100`} aria-hidden="true">
                 <div className={`h-full rounded-full ${bar}`} style={{ width: `${widthPct(value, max)}%` }} />
             </div>
-            <span className="text-xs font-bold tabular-nums text-gray-700 whitespace-nowrap">
-                {fmt(value)}{suffix}
-            </span>
+            <span className="text-xs font-bold tabular-nums text-gray-700 whitespace-nowrap">{display}</span>
         </li>
+    );
+}
+
+/** Rank circle: gold / silver / bronze for the first three places. */
+function RankBadge({ rank }: { rank: number }) {
+    const tone = rank === 1
+        ? "bg-amber-400 text-white"
+        : rank === 2
+            ? "bg-slate-300 text-slate-800"
+            : rank === 3
+                ? "bg-orange-300 text-orange-900"
+                : "bg-gray-100 text-gray-600";
+    return (
+        <span className={`inline-flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-full text-xs font-black tabular-nums ${tone}`}>
+            {rank === 1 ? <Crown className="w-4 h-4" aria-hidden="true" /> : rank}
+            {rank === 1 && <span className="sr-only">1</span>}
+        </span>
+    );
+}
+
+function YouBadge() {
+    return (
+        <span className="flex-shrink-0 rounded-full bg-indigo-600 px-2 py-0.5 text-[11px] font-black uppercase tracking-wider text-white">
+            You
+        </span>
     );
 }
 
@@ -105,8 +144,10 @@ export default function RankAnalysisCard({ initial, onRefresh, cardClass }: Rank
     };
 
     const maxMarks = data.totalMarks > 0 ? data.totalMarks : Math.max(data.yourScore, data.topScore, data.averageScore, 1);
+    const outOf = ` / ${formatMarks(maxMarks)}`;
     const percentile = Math.max(0, Math.min(100, data.percentile));
     const isTopper = data.rank === 1;
+    const youListed = data.topStudents.some(s => s.you);
 
     return (
         <section aria-labelledby="report-rank" className={`${cardClass} print:break-inside-avoid`}>
@@ -166,16 +207,87 @@ export default function RankAnalysisCard({ initial, onRefresh, cardClass }: Rank
                 </div>
             </div>
 
+            {/* Top 10 (live leaderboard) */}
+            {data.topStudents.length > 0 && (
+                <div className="mt-6 print:break-inside-avoid">
+                    <div className="flex flex-wrap items-baseline justify-between gap-2">
+                        <h3 className="text-sm font-black text-gray-900">
+                            Top {Math.min(MAX_TOP_STUDENTS, data.topStudents.length)} students
+                        </h3>
+                        <p className="text-xs text-gray-500">Live · equal scores share a rank</p>
+                    </div>
+                    <div className="mt-3 overflow-hidden rounded-2xl border border-gray-100">
+                        <table className="w-full table-fixed text-sm">
+                            <caption className="sr-only">Top students and their scores out of {formatMarks(maxMarks)}</caption>
+                            <thead className="bg-gray-50 text-left text-[11px] font-black uppercase tracking-wider text-gray-500">
+                                <tr>
+                                    <th scope="col" className="w-14 py-2 pl-3 sm:w-16 sm:pl-4">Rank</th>
+                                    <th scope="col" className="py-2 px-2">Name</th>
+                                    <th scope="col" className="w-24 py-2 pr-3 text-right sm:w-28 sm:pr-4">
+                                        Score <span className="normal-case tracking-normal font-semibold text-gray-400">/ {formatMarks(maxMarks)}</span>
+                                    </th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                {data.topStudents.map((s, i) => (
+                                    <tr
+                                        key={`${s.rank}-${i}`}
+                                        aria-current={s.you ? "true" : undefined}
+                                        className={`border-t border-gray-100 ${
+                                            s.you ? "bg-indigo-50" : i % 2 === 1 ? "bg-gray-50/60" : "bg-white"
+                                        }`}
+                                    >
+                                        <td className={`py-2 pl-3 sm:pl-4 ${s.you ? "border-l-4 border-indigo-500" : ""}`}>
+                                            <RankBadge rank={s.rank} />
+                                        </td>
+                                        <td className="py-2 px-2">
+                                            <div className="flex min-w-0 items-center gap-2">
+                                                <span
+                                                    className={`min-w-0 truncate ${s.you ? "font-black text-indigo-900" : "font-bold text-gray-900"}`}
+                                                    title={s.name}
+                                                >
+                                                    {s.name}
+                                                </span>
+                                                {s.you && <YouBadge />}
+                                            </div>
+                                        </td>
+                                        <td className="py-2 pr-3 text-right font-black tabular-nums text-gray-900 sm:pr-4">
+                                            {formatMarks(s.score)}
+                                        </td>
+                                    </tr>
+                                ))}
+                                {!youListed && (
+                                    <tr aria-current="true" className="border-t-2 border-dashed border-indigo-200 bg-indigo-50">
+                                        <td className="py-2 pl-3 sm:pl-4 border-l-4 border-indigo-500">
+                                            <RankBadge rank={data.rank} />
+                                        </td>
+                                        <td className="py-2 px-2">
+                                            <div className="flex min-w-0 items-center gap-2">
+                                                <span className="min-w-0 truncate font-black text-indigo-900">Your position</span>
+                                                <YouBadge />
+                                            </div>
+                                        </td>
+                                        <td className="py-2 pr-3 text-right font-black tabular-nums text-gray-900 sm:pr-4">
+                                            {formatMarks(data.yourScore)}
+                                        </td>
+                                    </tr>
+                                )}
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+            )}
+
             {/* Score comparison */}
             <div className="mt-6">
                 <h3 className="text-sm font-black text-gray-900">Score comparison</h3>
                 <p className="text-xs text-gray-500">
-                    Marks out of {fmt(maxMarks)} · class average {fmt(data.averagePercentage)}%
+                    Marks out of {formatMarks(maxMarks)} · class average {fmt(data.averagePercentage)}%
                 </p>
                 <ul aria-label="Score: you, class average and topper" className="mt-3 space-y-2.5">
-                    <BarRow label="You" value={data.yourScore} max={maxMarks} suffix={` / ${fmt(maxMarks)}`} bar={SERIES[0].bar} text={SERIES[0].text} thick />
-                    <BarRow label="Average" value={data.averageScore} max={maxMarks} suffix={` / ${fmt(maxMarks)}`} bar={SERIES[1].bar} text={SERIES[1].text} thick />
-                    <BarRow label="Topper" value={data.topScore} max={maxMarks} suffix={` / ${fmt(maxMarks)}`} bar={SERIES[2].bar} text={SERIES[2].text} thick />
+                    <BarRow label="You" value={data.yourScore} max={maxMarks} display={`${formatMarks(data.yourScore)}${outOf}`} bar={SERIES[0].bar} text={SERIES[0].text} thick />
+                    <BarRow label="Average" value={data.averageScore} max={maxMarks} display={`${formatMarks(data.averageScore)}${outOf}`} bar={SERIES[1].bar} text={SERIES[1].text} thick />
+                    <BarRow label="Topper" value={data.topScore} max={maxMarks} display={`${formatMarks(data.topScore)}${outOf}`} bar={SERIES[2].bar} text={SERIES[2].text} thick />
                 </ul>
             </div>
 
@@ -206,9 +318,9 @@ export default function RankAnalysisCard({ initial, onRefresh, cardClass }: Rank
                                         </span>
                                     </div>
                                     <ul aria-label={`${sec.section}: correct answers for you, class average and topper`} className="space-y-2">
-                                        <BarRow label="You" value={sec.yourCorrect} max={max} suffix={suffix} bar={SERIES[0].bar} text={SERIES[0].text} />
-                                        <BarRow label="Average" value={sec.averageCorrect} max={max} suffix={suffix} bar={SERIES[1].bar} text={SERIES[1].text} />
-                                        <BarRow label="Topper" value={sec.topCorrect} max={max} suffix={suffix} bar={SERIES[2].bar} text={SERIES[2].text} />
+                                        <BarRow label="You" value={sec.yourCorrect} max={max} display={`${fmt(sec.yourCorrect)}${suffix}`} bar={SERIES[0].bar} text={SERIES[0].text} />
+                                        <BarRow label="Average" value={sec.averageCorrect} max={max} display={`${fmt(sec.averageCorrect)}${suffix}`} bar={SERIES[1].bar} text={SERIES[1].text} />
+                                        <BarRow label="Topper" value={sec.topCorrect} max={max} display={`${fmt(sec.topCorrect)}${suffix}`} bar={SERIES[2].bar} text={SERIES[2].text} />
                                     </ul>
                                 </div>
                             );

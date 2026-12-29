@@ -132,3 +132,21 @@ CREATE TABLE IF NOT EXISTS attempt_answers (
     selected_answer CHAR(1),
     PRIMARY KEY (attempt_id, question_id)
 );
+
+-- v4: per-exam scoring. No row = 10 marks per correct answer, no negative marking.
+CREATE TABLE IF NOT EXISTS exam_scoring (
+    assessment_id INTEGER PRIMARY KEY REFERENCES assessments(id) ON DELETE CASCADE,
+    marks_per_correct NUMERIC(6,2) NOT NULL,
+    negative_marks_per_wrong NUMERIC(6,2) NOT NULL DEFAULT 0,
+    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+-- v4: roster entries with testing access (e.g. staff checking an exam): they may open the program's exams at
+-- any time and attempt them again; their attempts are left out of reports, rank analysis and the top 10.
+CREATE TABLE IF NOT EXISTS program_testers (
+    program_code VARCHAR(30) NOT NULL,
+    roll_number VARCHAR(30) NOT NULL,
+    added_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (program_code, roll_number),
+    FOREIGN KEY (program_code, roll_number) REFERENCES program_students(program_code, roll_number) ON DELETE CASCADE
+);
