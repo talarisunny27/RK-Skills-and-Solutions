@@ -5,7 +5,7 @@ import { useParams, useRouter } from "next/navigation";
 import { ExamQuestion, ExamSettings, ExamSubmitResponse, MyExamResult, QuestionResult, RankAnalysis, SectionResult } from "@/app/lib/types";
 import { useUser } from "@clerk/nextjs";
 import {
-    Clock, CheckCircle2, AlertCircle, X, ChevronLeft, ChevronRight,
+    Clock, CheckCircle2, AlertCircle, X, ChevronLeft,
     Bookmark, Trash2, Send, Trophy, Target, ListChecks, Video, ShieldAlert,
     Printer, Lightbulb, TrendingUp, TrendingDown, ClipboardCheck, LayoutGrid, Save
 } from "lucide-react";
@@ -874,19 +874,6 @@ export default function ExamPage() {
                         {formatTime(timeLeft)}
                     </div>
                     <button
-                        onClick={() => {
-                            if (window.confirm("Leaving now will end your exam session without submitting. Continue?")) {
-                                stopProctoring();
-                                endSessionLock();
-                                router.push(backHref);
-                            }
-                        }}
-                        aria-label="Exit exam"
-                        className="flex items-center justify-center gap-1.5 min-h-[40px] min-w-[40px] px-2.5 sm:px-3 py-1.5 rounded-xl border border-gray-200 text-xs font-bold text-gray-600 hover:bg-gray-50 transition-all"
-                    >
-                        <X className="w-4 h-4 sm:w-3.5 sm:h-3.5" /> <span className="hidden sm:inline">Exit</span>
-                    </button>
-                    <button
                         onClick={() => handleSubmit(false)}
                         className="flex items-center gap-1.5 min-h-[40px] px-3 sm:px-4 py-1.5 bg-indigo-600 text-white rounded-xl text-xs font-black hover:bg-indigo-700 transition-all shadow-sm"
                     >
@@ -963,7 +950,7 @@ export default function ExamPage() {
                         </div>
                     )}
 
-                    {/* Action bar. Phones: Mark & Next / Clear / Palette on top, Prev / Save & Next / Next below.
+                    {/* Action bar. Phones: Mark & Next / Clear / Palette on top, Prev / Save & Next below.
                         md and up: one row. */}
                     <div className="bg-white border-t border-gray-100 px-3 sm:px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] flex flex-col gap-2 md:flex-row md:items-center md:justify-between md:gap-3 flex-shrink-0">
                         <div className="grid grid-cols-3 gap-2 md:flex">
@@ -1004,13 +991,6 @@ export default function ExamPage() {
                                 className="flex-1 md:flex-none flex items-center justify-center gap-1.5 min-h-[44px] px-4 py-2 bg-emerald-600 text-white rounded-xl text-sm font-black hover:bg-emerald-700 transition-all shadow-sm"
                             >
                                 <Save className="w-4 h-4" /> {currentIdx === questions.length - 1 ? "Save" : "Save & Next"}
-                            </button>
-                            <button
-                                onClick={() => goTo(Math.min(questions.length - 1, currentIdx + 1))}
-                                disabled={currentIdx === questions.length - 1}
-                                className="flex items-center justify-center gap-1 sm:gap-1.5 min-h-[44px] px-3 sm:px-4 py-2 bg-indigo-600 text-white rounded-xl text-sm font-bold hover:bg-indigo-700 disabled:opacity-40 disabled:cursor-not-allowed transition-all"
-                            >
-                                Next <ChevronRight className="w-4 h-4" />
                             </button>
                         </div>
                     </div>
