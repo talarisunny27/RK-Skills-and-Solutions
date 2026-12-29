@@ -1,29 +1,14 @@
 // app/layout.tsx
 import type { Metadata } from 'next';
-import { DM_Sans, Syne, Space_Mono } from 'next/font/google';
 import './globals.css';
 import { getClerkPublicConfig } from './lib/env';
 import { Providers } from './providers';
 import SyncUser from './components/SyncUser';
 import CollegeOnboarding from './components/CollegeOnboarding';
 
-const dmSans = DM_Sans({
-  subsets: ['latin'],
-  weight: ['300', '400', '500', '700'],
-  variable: '--font-dm-sans',
-});
-
-const syne = Syne({
-  subsets: ['latin'],
-  weight: ['400', '600', '700', '800'],
-  variable: '--font-syne',
-});
-
-const spaceMono = Space_Mono({
-  subsets: ['latin'],
-  weight: ['400', '700'],
-  variable: '--font-space-mono',
-});
+// DM Sans is self-hosted from public/fonts (see the @font-face rules in globals.css) rather than
+// fetched from Google Fonts at build time: Google sometimes answers with font URLs that have no
+// file extension, which crashes the next/font/google loader in Next 15.2 and fails the build.
 
 export const metadata: Metadata = {
   title: 'RK Skills & Solutions — Campus Placement Leaders',
@@ -41,10 +26,11 @@ export default function RootLayout({
   const clerkConfig = getClerkPublicConfig();
 
   return (
-    <html lang="en" className={`${dmSans.variable} ${syne.variable} ${spaceMono.variable}`}>
+    <html lang="en">
       <head>
         <meta name="theme-color" content="#060913" />
         <meta name="viewport" content="width=device-width, initial-scale=1" />
+        <link rel="preload" href="/fonts/dm-sans-latin.woff2" as="font" type="font/woff2" crossOrigin="" />
       </head>
       <body className="antialiased bg-[#060913] text-[#EAF2FF] min-h-screen">
         <Providers clerkConfig={clerkConfig}>
