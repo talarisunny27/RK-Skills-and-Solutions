@@ -10,7 +10,7 @@ import {
     Printer, Lightbulb, TrendingUp, TrendingDown, ClipboardCheck, LayoutGrid, Save
 } from "lucide-react";
 import {
-    QuestionStatus, STATUS_META, countStatuses, StatusStrip, PaletteLegend, PaletteGrid, QuestionPaletteSheet,
+    QuestionStatus, STATUS_META, countStatuses, PaletteLegend, PaletteGrid, QuestionPaletteSheet,
 } from "./QuestionPalette";
 import RankAnalysisCard, { normalizeRankAnalysis } from "./RankAnalysisCard";
 
@@ -903,12 +903,7 @@ export default function ExamPage() {
                         ))}
                     </div>
 
-                    {/* Status strip: always visible, same colours as the palette legend */}
-                    <div className="bg-gray-50 border-b border-gray-100 px-3 sm:px-4 py-2 flex-shrink-0">
-                        <StatusStrip counts={statusCounts} />
-                    </div>
-
-                    {/* Question */}
+                    {/* Question (the status counts live in the palette: side panel on desktop, Palette sheet on phones) */}
                     {currentQ && (
                         <div className={`flex-1 min-h-0 overflow-y-auto p-4 sm:p-6 space-y-6 ${settings.cameraProctoring ? "pb-24 lg:pb-6" : ""}`}>
                             <div>

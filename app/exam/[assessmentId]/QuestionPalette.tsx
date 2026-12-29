@@ -47,27 +47,6 @@ export function countStatuses(
     return counts;
 }
 
-/** Compact always-visible strip: a swatch holding the count, plus the label. Wraps on narrow phones. */
-export function StatusStrip({ counts }: { counts: StatusCounts }) {
-    return (
-        <ul aria-label="Question status summary" className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
-            {STATUS_META.map(m => (
-                <li key={m.key} className="flex items-center gap-1.5">
-                    <span
-                        aria-hidden="true"
-                        className={`inline-flex h-6 min-w-6 items-center justify-center rounded-md px-1 text-xs font-black tabular-nums ${m.swatch}`}
-                    >
-                        {counts[m.key]}
-                    </span>
-                    <span className="text-xs font-bold text-gray-600 whitespace-nowrap">
-                        <span className="sr-only">{counts[m.key]} </span>{m.label}
-                    </span>
-                </li>
-            ))}
-        </ul>
-    );
-}
-
 /** Legend with counts; `showCurrent` adds the "Current question" swatch used by the palette. */
 export function PaletteLegend({ counts, showCurrent = true, columns = 1 }: { counts: StatusCounts; showCurrent?: boolean; columns?: 1 | 2 }) {
     return (
