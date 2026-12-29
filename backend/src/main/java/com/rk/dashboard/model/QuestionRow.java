@@ -10,5 +10,12 @@ public record QuestionRow(
     String optionC,
     String optionD,
     String correctAnswer,
-    String difficulty
-) {}
+    String difficulty,
+    String solution
+) {
+    /** Row without a solution (PDF uploads). */
+    public QuestionRow(int assessmentId, String section, String text, String optionA, String optionB,
+                       String optionC, String optionD, String correctAnswer, String difficulty) {
+        this(assessmentId, section, text, optionA, optionB, optionC, optionD, correctAnswer, difficulty, null);
+    }
+}

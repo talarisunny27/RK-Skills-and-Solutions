@@ -1,33 +1,42 @@
 package com.rk.dashboard.repository;
 
+import com.rk.dashboard.model.ExamSettingsDTO;
 import com.rk.dashboard.model.QuestionDTO;
+import com.rk.dashboard.model.QuestionKey;
 import com.rk.dashboard.model.QuestionRow;
-import com.rk.dashboard.model.SubmitAttemptRequest;
-import com.rk.dashboard.model.SubmitAttemptResponse;
-import com.rk.dashboard.model.QuestionResultDTO;
 import org.jooq.DSLContext;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.Transactional;
 
-import java.util.ArrayList;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
+import static com.rk.dashboard.jooq.tables.AssessmentSettings.ASSESSMENT_SETTINGS;
 import static com.rk.dashboard.jooq.tables.Assessments.ASSESSMENTS;
+import static com.rk.dashboard.jooq.tables.AttemptAnswers.ATTEMPT_ANSWERS;
+import static com.rk.dashboard.jooq.tables.QuestionSolutions.QUESTION_SOLUTIONS;
 import static com.rk.dashboard.jooq.tables.Questions.QUESTIONS;
 import static com.rk.dashboard.jooq.tables.UserAttempts.USER_ATTEMPTS;
+import static com.rk.dashboard.jooq.tables.Users.USERS;
 
 @Repository
 public class ExamRepository {
 
     private final DSLContext dsl;
-    private final UserRepository userRepository;
 
-    public ExamRepository(DSLContext dsl, UserRepository userRepository) {
+    public ExamRepository(DSLContext dsl) {
         this.dsl = dsl;
-        this.userRepository = userRepository;
     }
+
+    /** A stored attempt (attemptDate as ISO-8601). */
+    public record AttemptRecord(int id, int score, int rightAnswers, int wrongAnswers, String attemptDate) {}
+
+    /** Number of questions and solutions saved by an upload. */
+    public record UploadCounts(int questions, int solutions) {}
 
     /** Basic facts about an assessment needed for access checks and the exam page. */
     public record ExamBasics(int id, String title, int duration, String college) {}
@@ -77,7 +86,7 @@ public class ExamRepository {
         return dsl.fetchCount(QUESTIONS, QUESTIONS.ASSESSMENT_ID.eq(assessmentId));
     }
 
-    /** Deletes all existing questions before re-upload. */
+    /** Deletes all existing questions before re-upload (their solutions go with them: ON DELETE CASCADE). */
     @Transactional
     public void deleteQuestionsForAssessment(int assessmentId) {
         dsl.deleteFrom(QUESTIONS)
@@ -85,7 +94,34 @@ public class ExamRepository {
            .execute();
     }
 
-    /** Batch-inserts parsed question rows (including correctAnswer) into the DB. */
+    /** Replaces an assessment's questions (and solutions) in one transaction. */
+    @Transactional
+    public UploadCounts replaceQuestions(int assessmentId, List<QuestionRow> rows) {
+        deleteQuestionsForAssessment(assessmentId);
+        int questions = 0, solutions = 0;
+        for (QuestionRow q : rows) {
+            Integer id = dsl.insertInto(QUESTIONS,
+                        QUESTIONS.ASSESSMENT_ID, QUESTIONS.SECTION, QUESTIONS.TEXT,
+                        QUESTIONS.OPTION_A, QUESTIONS.OPTION_B,
+                        QUESTIONS.OPTION_C, QUESTIONS.OPTION_D,
+                        QUESTIONS.CORRECT_ANSWER, QUESTIONS.DIFFICULTY)
+                   .values(q.assessmentId(), q.section(), q.text(),
+                           q.optionA(), q.optionB(), q.optionC(), q.optionD(),
+                           q.correctAnswer(), q.difficulty())
+                   .returning(QUESTIONS.ID)
+                   .fetchOne(QUESTIONS.ID);
+            questions++;
+            if (id != null && q.solution() != null && !q.solution().isBlank()) {
+                dsl.insertInto(QUESTION_SOLUTIONS, QUESTION_SOLUTIONS.QUESTION_ID, QUESTION_SOLUTIONS.SOLUTION)
+                   .values(id, q.solution())
+                   .execute();
+                solutions++;
+            }
+        }
+        return new UploadCounts(questions, solutions);
+    }
+
+    /** Batch-inserts parsed question rows (including correctAnswer) into the DB. Solutions are not saved here. */
     @Transactional
     public int saveQuestions(List<QuestionRow> rows) {
         if (rows.isEmpty()) return 0;
@@ -104,54 +140,117 @@ public class ExamRepository {
         return results.length;
     }
 
-    /** Scores submitted answers, writes to user_attempts, returns summary. */
+    /** Questions of an exam with answer key and solution, in question order. */
+    public List<QuestionKey> findQuestionKeys(int assessmentId) {
+        return dsl.select(QUESTIONS.ID, QUESTIONS.SECTION, QUESTIONS.TEXT, QUESTIONS.CORRECT_ANSWER,
+                          QUESTION_SOLUTIONS.SOLUTION)
+                  .from(QUESTIONS)
+                  .leftJoin(QUESTION_SOLUTIONS).on(QUESTION_SOLUTIONS.QUESTION_ID.eq(QUESTIONS.ID))
+                  .where(QUESTIONS.ASSESSMENT_ID.eq(assessmentId))
+                  .orderBy(QUESTIONS.ID.asc())
+                  .fetch(r -> new QuestionKey(r.get(QUESTIONS.ID), r.get(QUESTIONS.SECTION), r.get(QUESTIONS.TEXT),
+                          r.get(QUESTIONS.CORRECT_ANSWER), r.get(QUESTION_SOLUTIONS.SOLUTION)));
+    }
+
+    // ── Settings ──────────────────────────────────────────────────────────
+    public Optional<ExamSettingsDTO> findSettings(int assessmentId) {
+        return dsl.selectFrom(ASSESSMENT_SETTINGS)
+                  .where(ASSESSMENT_SETTINGS.ASSESSMENT_ID.eq(assessmentId))
+                  .fetchOptional(r -> new ExamSettingsDTO(r.getCameraProctoring(), r.getFullscreenLockdown(),
+                          r.getMinSecondsPerQuestion(), r.getShowSolutions()));
+    }
+
     @Transactional
-    public SubmitAttemptResponse scoreAndSaveAttempt(int assessmentId, SubmitAttemptRequest req) {
-        // 1. Ensure User exists in our DB (idempotent) to avoid FK violation
-        userRepository.upsertUser(new com.rk.dashboard.model.UserDTO(
-            req.userId(), "student@rk.com", "Student", "TKR College"
-        ));
+    public void upsertSettings(int assessmentId, ExamSettingsDTO s) {
+        LocalDateTime now = LocalDateTime.now();
+        dsl.insertInto(ASSESSMENT_SETTINGS,
+                        ASSESSMENT_SETTINGS.ASSESSMENT_ID, ASSESSMENT_SETTINGS.CAMERA_PROCTORING,
+                        ASSESSMENT_SETTINGS.FULLSCREEN_LOCKDOWN, ASSESSMENT_SETTINGS.MIN_SECONDS_PER_QUESTION,
+                        ASSESSMENT_SETTINGS.SHOW_SOLUTIONS, ASSESSMENT_SETTINGS.UPDATED_AT)
+           .values(assessmentId, s.cameraProctoring(), s.fullscreenLockdown(), s.minSecondsPerQuestion(),
+                   s.showSolutions(), now)
+           .onConflict(ASSESSMENT_SETTINGS.ASSESSMENT_ID)
+           .doUpdate()
+           .set(ASSESSMENT_SETTINGS.CAMERA_PROCTORING, s.cameraProctoring())
+           .set(ASSESSMENT_SETTINGS.FULLSCREEN_LOCKDOWN, s.fullscreenLockdown())
+           .set(ASSESSMENT_SETTINGS.MIN_SECONDS_PER_QUESTION, s.minSecondsPerQuestion())
+           .set(ASSESSMENT_SETTINGS.SHOW_SOLUTIONS, s.showSolutions())
+           .set(ASSESSMENT_SETTINGS.UPDATED_AT, now)
+           .execute();
+    }
 
-        // 2. Fetch correct answers
-        Map<Integer, String> correctAnswers = dsl
-            .select(QUESTIONS.ID, QUESTIONS.CORRECT_ANSWER)
-            .from(QUESTIONS)
-            .where(QUESTIONS.ASSESSMENT_ID.eq(assessmentId))
-            .fetchMap(QUESTIONS.ID, QUESTIONS.CORRECT_ANSWER);
+    // ── Attempts ──────────────────────────────────────────────────────────
+    /** True if the user has at least one attempt at the assessment. */
+    public boolean hasAttempt(String userId, int assessmentId) {
+        if (userId == null || userId.isBlank()) return false;
+        return dsl.fetchExists(USER_ATTEMPTS,
+                USER_ATTEMPTS.USER_ID.eq(userId).and(USER_ATTEMPTS.ASSESSMENT_ID.eq(assessmentId)));
+    }
 
-        int right = 0, wrong = 0;
-        List<QuestionResultDTO> questionResults = new ArrayList<>();
+    /**
+     * Makes sure a users row exists (placeholder values only for a NEW user; an existing user's details are never
+     * overwritten) and row-locks it until the transaction ends, so concurrent submits by the same user are
+     * serialised. Must be called inside a transaction.
+     */
+    public void ensureUserAndLock(String userId) {
+        dsl.insertInto(USERS, USERS.ID, USERS.EMAIL, USERS.NAME, USERS.COLLEGE)
+           .values(userId, "student@rk.com", "Student", "TKR College")
+           .onConflictDoNothing()
+           .execute();
+        dsl.select(USERS.ID).from(USERS).where(USERS.ID.eq(userId)).forUpdate().fetch();
+    }
 
-        for (Map.Entry<Integer, String> entry : correctAnswers.entrySet()) {
-            int qId = entry.getKey();
-            String correct = entry.getValue() != null ? entry.getValue().trim() : "";
-            
-            String userAns = req.answers().get(qId);
-            boolean isCorrect = false;
+    /** Inserts an attempt and returns it (id and attempt date from the database). */
+    public AttemptRecord insertAttempt(String userId, int assessmentId, int score, int right, int wrong) {
+        var r = dsl.insertInto(USER_ATTEMPTS,
+                        USER_ATTEMPTS.USER_ID, USER_ATTEMPTS.ASSESSMENT_ID,
+                        USER_ATTEMPTS.SCORE, USER_ATTEMPTS.RIGHT_ANSWERS, USER_ATTEMPTS.WRONG_ANSWERS)
+                   .values(userId, assessmentId, score, right, wrong)
+                   .returning(USER_ATTEMPTS.ID, USER_ATTEMPTS.ATTEMPT_DATE)
+                   .fetchOne();
+        return new AttemptRecord(r.getId(), score, right, wrong, ts(r.getAttemptDate()));
+    }
 
-            if (userAns != null && !userAns.trim().isEmpty()) {
-                if (correct.equalsIgnoreCase(userAns.trim())) {
-                    isCorrect = true;
-                    right++;
-                } else {
-                    wrong++;
-                }
-            }
-            
-            questionResults.add(new QuestionResultDTO(qId, userAns, correct, isCorrect));
-        }
+    /** One attempt_answers row per question (null = unanswered). */
+    public void insertAttemptAnswers(int attemptId, Map<Integer, String> answers) {
+        if (answers.isEmpty()) return;
+        dsl.batch(
+            answers.entrySet().stream().map(a ->
+                dsl.insertInto(ATTEMPT_ANSWERS,
+                        ATTEMPT_ANSWERS.ATTEMPT_ID, ATTEMPT_ANSWERS.QUESTION_ID, ATTEMPT_ANSWERS.SELECTED_ANSWER)
+                   .values(attemptId, a.getKey(), a.getValue())
+            ).toList()
+        ).execute();
+    }
 
-        int total = correctAnswers.size();
-        int score = right * 10;
-        String pct = total > 0 ? Math.round((double) right / total * 100) + "%" : "0%";
+    /** The user's first (lowest id) or latest (highest id) attempt at an exam. */
+    public Optional<AttemptRecord> findAttempt(String userId, int assessmentId, boolean first) {
+        if (userId == null || userId.isBlank()) return Optional.empty();
+        return dsl.select(USER_ATTEMPTS.ID, USER_ATTEMPTS.SCORE, USER_ATTEMPTS.RIGHT_ANSWERS,
+                          USER_ATTEMPTS.WRONG_ANSWERS, USER_ATTEMPTS.ATTEMPT_DATE)
+                  .from(USER_ATTEMPTS)
+                  .where(USER_ATTEMPTS.USER_ID.eq(userId))
+                  .and(USER_ATTEMPTS.ASSESSMENT_ID.eq(assessmentId))
+                  .orderBy(first ? USER_ATTEMPTS.ID.asc() : USER_ATTEMPTS.ID.desc())
+                  .limit(1)
+                  .fetchOptional(r -> new AttemptRecord(r.get(USER_ATTEMPTS.ID), r.get(USER_ATTEMPTS.SCORE),
+                          r.get(USER_ATTEMPTS.RIGHT_ANSWERS), r.get(USER_ATTEMPTS.WRONG_ANSWERS),
+                          ts(r.get(USER_ATTEMPTS.ATTEMPT_DATE))));
+    }
 
-        // 3. Save attempt
-        dsl.insertInto(USER_ATTEMPTS,
-                USER_ATTEMPTS.USER_ID, USER_ATTEMPTS.ASSESSMENT_ID,
-                USER_ATTEMPTS.SCORE, USER_ATTEMPTS.RIGHT_ANSWERS, USER_ATTEMPTS.WRONG_ANSWERS)
-            .values(req.userId(), assessmentId, score, right, wrong)
-            .execute();
+    /** Stored answers of one attempt: question id → A-D or null (empty map if none were stored). */
+    public Map<Integer, String> findAttemptAnswers(int attemptId) {
+        Map<Integer, String> out = new LinkedHashMap<>();
+        dsl.select(ATTEMPT_ANSWERS.QUESTION_ID, ATTEMPT_ANSWERS.SELECTED_ANSWER)
+           .from(ATTEMPT_ANSWERS)
+           .where(ATTEMPT_ANSWERS.ATTEMPT_ID.eq(attemptId))
+           .orderBy(ATTEMPT_ANSWERS.QUESTION_ID.asc())
+           .forEach(r -> out.put(r.get(ATTEMPT_ANSWERS.QUESTION_ID), r.get(ATTEMPT_ANSWERS.SELECTED_ANSWER)));
+        return out;
+    }
 
-        return new SubmitAttemptResponse(score, right, wrong, total, pct, questionResults);
+    /** TIMESTAMP columns hold the JVM's local time; attach that zone for an unambiguous ISO-8601 instant. */
+    private static String ts(LocalDateTime t) {
+        return t == null ? null : t.atZone(ZoneId.systemDefault()).toOffsetDateTime().toString();
     }
 }

@@ -228,13 +228,17 @@ export default function AdminQuestions() {
                         <div className="overflow-x-auto">
                             <table className="text-[10px] text-blue-700 w-full">
                                 <thead><tr className="font-black border-b border-blue-200">
-                                    <td className="pb-1 pr-2">Section</td><td className="pb-1 pr-2">Question</td><td className="pb-1 pr-2">Option A</td><td className="pb-1 pr-2">Option B</td><td className="pb-1 pr-2">Option C</td><td className="pb-1 pr-2">Option D</td><td className="pb-1 pr-2">Correct</td><td className="pb-1">Difficulty</td>
+                                    <td className="pb-1 pr-2">Section</td><td className="pb-1 pr-2">Question</td><td className="pb-1 pr-2">Option A</td><td className="pb-1 pr-2">Option B</td><td className="pb-1 pr-2">Option C</td><td className="pb-1 pr-2">Option D</td><td className="pb-1 pr-2">Correct</td><td className="pb-1 pr-2">Difficulty</td><td className="pb-1">Solution <span className="font-medium">(optional)</span></td>
                                 </tr></thead>
                                 <tbody><tr className="opacity-75">
-                                    <td className="pr-2">General</td><td className="pr-2">What is...?</td><td className="pr-2">ans A</td><td className="pr-2">ans B</td><td className="pr-2">ans C</td><td className="pr-2">ans D</td><td className="pr-2">A</td><td>Medium</td>
+                                    <td className="pr-2">General</td><td className="pr-2">What is...?</td><td className="pr-2">ans A</td><td className="pr-2">ans B</td><td className="pr-2">ans C</td><td className="pr-2">ans D</td><td className="pr-2">A</td><td className="pr-2">Medium</td><td>Step 1: ... Step 2: ...</td>
                                 </tr></tbody>
                             </table>
                         </div>
+                        <p className="text-xs text-blue-700 mt-2">
+                            Optional <strong>Solution</strong> column (header &quot;Solution&quot;, &quot;Solutions&quot;, &quot;Explanation&quot; or &quot;Answer Explanation&quot;):
+                            a step-by-step solution shown to students after they submit, when the exam&apos;s rules allow it. Line breaks are kept. PDF uploads don&apos;t include solutions.
+                        </p>
                     </div>
 
                     {/* Upload Button */}

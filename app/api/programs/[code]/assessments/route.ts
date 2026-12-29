@@ -3,6 +3,7 @@ import { auth } from "@clerk/nextjs/server";
 import { backendUrl, internalHeaders, readResponsePreview } from "@/app/lib/server-api";
 
 const CODE_PATTERN = /^[A-Za-z0-9_-]{1,30}$/;
+const ERROR_CODE_PATTERN = /^[A-Z_]{1,40}$/;
 const GENERIC_ERROR = "Couldn't load this program's exams right now. Please try again.";
 
 export async function GET(
@@ -27,12 +28,14 @@ export async function GET(
 
         if (response.status < 500) {
             const text = await response.text().catch(() => "");
-            let message = "Request failed.";
+            const out: { error: string; code?: string } = { error: "Request failed." };
             try {
                 const parsed = JSON.parse(text);
-                if (typeof parsed?.error === "string" && parsed.error) message = parsed.error;
+                if (typeof parsed?.error === "string" && parsed.error) out.error = parsed.error;
+                // e.g. HALL_LOCKED: the page switches back to the "Enter the exam hall" form.
+                if (typeof parsed?.code === "string" && ERROR_CODE_PATTERN.test(parsed.code)) out.code = parsed.code;
             } catch { /* non-JSON body */ }
-            return NextResponse.json({ error: message }, { status: response.status });
+            return NextResponse.json(out, { status: response.status });
         }
 
         console.error(`[api/programs/assessments] backend returned ${response.status}:`, await readResponsePreview(response));

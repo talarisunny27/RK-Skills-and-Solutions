@@ -12,12 +12,15 @@ import org.springframework.web.multipart.MultipartFile;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 
 /**
  * Parses question papers from Excel (.xlsx) or PDF.
  *
  * Excel columns (row 1 = header, data from row 2):
  *   Section | Question | Option A | Option B | Option C | Option D | Correct (A-D) | Difficulty
+ * plus an optional column headed "Solution", "Solutions", "Explanation" or "Answer Explanation" (any position).
  *
  * PDF format per question block:
  *   1. Question text
@@ -29,28 +32,47 @@ import java.util.List;
 @Service
 public class QuestionParserService {
 
+    static final Set<String> SOLUTION_HEADERS = Set.of("solution", "solutions", "explanation", "answer explanation");
+
     public List<QuestionRow> parseExcel(MultipartFile file, int assessmentId) throws IOException {
-        List<QuestionRow> rows = new ArrayList<>();
         try (Workbook wb = new XSSFWorkbook(file.getInputStream())) {
-            Sheet sheet = wb.getSheetAt(0);
-            for (int i = 1; i <= sheet.getLastRowNum(); i++) {
-                Row row = sheet.getRow(i);
-                if (row == null) continue;
-                String section = str(row, 0);
-                String text    = str(row, 1);
-                String optA    = str(row, 2);
-                String optB    = str(row, 3);
-                String optC    = str(row, 4);
-                String optD    = str(row, 5);
-                String answer  = str(row, 6).toUpperCase().trim();
-                String diff    = str(row, 7);
-                if (text.isBlank()) continue;
-                if (!answer.matches("[ABCD]")) answer = "A";
-                rows.add(new QuestionRow(assessmentId,
-                        section.isBlank() ? "General" : section,
-                        text, optA, optB, optC, optD, answer,
-                        diff.isBlank() ? "Medium" : diff));
-            }
+            return parseWorkbook(wb, assessmentId);
+        }
+    }
+
+    /** Index of the optional solution column in the header row, or -1. */
+    static int solutionColumn(Row header) {
+        if (header == null) return -1;
+        for (Cell cell : header) {
+            if (cell.getCellType() != CellType.STRING) continue;
+            String h = cell.getStringCellValue().trim().toLowerCase(Locale.ROOT).replaceAll("\\s+", " ");
+            if (SOLUTION_HEADERS.contains(h)) return cell.getColumnIndex();
+        }
+        return -1;
+    }
+
+    List<QuestionRow> parseWorkbook(Workbook wb, int assessmentId) {
+        List<QuestionRow> rows = new ArrayList<>();
+        Sheet sheet = wb.getSheetAt(0);
+        int solutionCol = solutionColumn(sheet.getRow(0));
+        for (int i = 1; i <= sheet.getLastRowNum(); i++) {
+            Row row = sheet.getRow(i);
+            if (row == null) continue;
+            String section = str(row, 0);
+            String text    = str(row, 1);
+            String optA    = str(row, 2);
+            String optB    = str(row, 3);
+            String optC    = str(row, 4);
+            String optD    = str(row, 5);
+            String answer  = str(row, 6).toUpperCase().trim();
+            String diff    = solutionCol == 7 ? "" : str(row, 7);   // a Solution column may sit where Difficulty would
+            if (text.isBlank()) continue;
+            if (!answer.matches("[ABCD]")) answer = "A";
+            String solution = solutionCol < 0 ? null : ExamResults.cleanSolution(str(row, solutionCol));
+            rows.add(new QuestionRow(assessmentId,
+                    section.isBlank() ? "General" : section,
+                    text, optA, optB, optC, optD, answer,
+                    diff.isBlank() ? "Medium" : diff, solution));
         }
         return rows;
     }

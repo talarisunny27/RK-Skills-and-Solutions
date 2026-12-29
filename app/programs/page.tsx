@@ -7,6 +7,7 @@ import {
     AlertCircle,
     ArrowRight,
     BadgeCheck,
+    DoorOpen,
     Folder,
     FolderLock,
     FolderOpen,
@@ -55,8 +56,8 @@ export default function ProgramsPage() {
                             <span className="block text-amber-700">unlocked by roll number.</span>
                         </h1>
                         <p className="mt-3 max-w-xl text-sm sm:text-base text-gray-600">
-                            Each folder holds the live exams for one program. Open a folder and register once with
-                            your college roll number to get access.
+                            Each folder is the exam hall for one program. Open it and enter with your college roll
+                            number and name. The first time, you&apos;ll also verify your college email.
                         </p>
                     </div>
                 </div>
@@ -97,20 +98,26 @@ export default function ProgramsPage() {
                     </div>
                 ) : (
                     <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-5">
-                        {programs.map((program) => (
+                        {programs.map((program) => {
+                            const inHall = program.registered && program.hallOpen;
+                            return (
                             <Link
                                 key={program.code}
                                 href={`/programs/${encodeURIComponent(program.code)}`}
                                 className="group relative overflow-hidden rounded-[1.75rem] border border-gray-200 bg-white p-6 shadow-sm transition-all hover:-translate-y-1 hover:shadow-2xl focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
                             >
-                                <div className={`absolute -right-8 -top-8 h-28 w-28 rounded-full ${program.registered ? "bg-emerald-50" : "bg-amber-50"}`} />
+                                <div className={`absolute -right-8 -top-8 h-28 w-28 rounded-full ${
+                                    inHall ? "bg-emerald-50" : program.registered ? "bg-indigo-50" : "bg-amber-50"
+                                }`} />
                                 <div className="relative">
                                     <div className={`inline-flex h-12 w-12 items-center justify-center rounded-2xl text-white shadow-lg ${
-                                        program.registered
+                                        inHall
                                             ? "bg-gradient-to-br from-emerald-600 to-teal-400"
-                                            : "bg-gradient-to-br from-amber-500 to-orange-400"
+                                            : program.registered
+                                                ? "bg-gradient-to-br from-indigo-600 to-sky-400"
+                                                : "bg-gradient-to-br from-amber-500 to-orange-400"
                                     }`}>
-                                        {program.registered ? <FolderOpen className="w-6 h-6" /> : <FolderLock className="w-6 h-6" />}
+                                        {inHall ? <FolderOpen className="w-6 h-6" /> : <FolderLock className="w-6 h-6" />}
                                     </div>
                                     <p className="mt-4 text-xs font-black uppercase tracking-[0.24em] text-gray-400">{program.code}</p>
                                     <h2 className="mt-1 text-xl font-black leading-tight text-gray-950">{program.name}</h2>
@@ -118,10 +125,15 @@ export default function ProgramsPage() {
                                         {program.description || "Live exams for this program."}
                                     </p>
                                     <div className="mt-5 flex items-center justify-between gap-3">
-                                        {program.registered ? (
+                                        {inHall ? (
                                             <span className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-3 py-1 text-xs font-bold text-emerald-700">
+                                                <DoorOpen className="w-3.5 h-3.5" />
+                                                In hall
+                                            </span>
+                                        ) : program.registered ? (
+                                            <span className="inline-flex items-center gap-1 rounded-full border border-indigo-200 bg-indigo-50 px-3 py-1 text-xs font-bold text-indigo-700">
                                                 <BadgeCheck className="w-3.5 h-3.5" />
-                                                Registered
+                                                Registered · enter hall
                                             </span>
                                         ) : (
                                             <span className="inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-3 py-1 text-xs font-bold text-amber-700">
@@ -136,7 +148,8 @@ export default function ProgramsPage() {
                                     </div>
                                 </div>
                             </Link>
-                        ))}
+                            );
+                        })}
                     </div>
                 )}
             </div>

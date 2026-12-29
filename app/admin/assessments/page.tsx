@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useCallback } from "react";
 import {
     Plus,
     Calendar,
@@ -11,7 +11,9 @@ import {
     Layout,
     X,
     Trash2,
-    Loader2
+    Loader2,
+    SlidersHorizontal,
+    CircleAlert,
 } from "lucide-react";
 import { CollegeLevel, Assessment } from "@/app/lib/types";
 import {
@@ -27,6 +29,280 @@ const colleges: CollegeLevel[] = ["KMIT", "CBIT", "MGIT", "ALL"];
 const assessmentTypes = ["ASSESSMENT", "PRACTICE"];
 const defaultSubmodule = getSubmodulesForModule(DEFAULT_ASSESSMENT_MODULE)[0];
 
+/** Per-exam rules (GET/PUT /api/admin/exam/{id}/settings). */
+interface ExamRules {
+    cameraProctoring: boolean;
+    fullscreenLockdown: boolean;
+    minSecondsPerQuestion: number;
+    showSolutions: boolean;
+}
+
+function RuleToggle({
+    id,
+    label,
+    description,
+    checked,
+    disabled,
+    onChange,
+}: {
+    id: string;
+    label: string;
+    description: string;
+    checked: boolean;
+    disabled?: boolean;
+    onChange: (value: boolean) => void;
+}) {
+    return (
+        <div className="flex items-start justify-between gap-4 py-3">
+            <div className="min-w-0">
+                <p id={`${id}-label`} className="text-sm font-bold text-gray-800">{label}</p>
+                <p id={`${id}-desc`} className="text-xs text-gray-500 mt-0.5">{description}</p>
+            </div>
+            <button
+                type="button"
+                role="switch"
+                aria-checked={checked}
+                aria-labelledby={`${id}-label`}
+                aria-describedby={`${id}-desc`}
+                disabled={disabled}
+                onClick={() => onChange(!checked)}
+                className={`relative inline-flex h-6 w-11 flex-shrink-0 rounded-full transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 disabled:opacity-60 ${checked ? "bg-indigo-600" : "bg-gray-300"}`}
+            >
+                <span className={`absolute top-0.5 h-5 w-5 rounded-full bg-white shadow transition-transform ${checked ? "translate-x-5" : "translate-x-0.5"}`} />
+            </button>
+        </div>
+    );
+}
+
+function ExamRulesModal({ assessment, onClose }: { assessment: Assessment; onClose: () => void }) {
+    const [rules, setRules] = useState<ExamRules | null>(null);
+    const [secondsText, setSecondsText] = useState("");
+    const [loading, setLoading] = useState(true);
+    const [saving, setSaving] = useState(false);
+    const [error, setError] = useState<string | null>(null);
+    const [saved, setSaved] = useState(false);
+
+    const url = `/api/admin/exam/${encodeURIComponent(String(assessment.id))}/settings`;
+
+    const load = useCallback(async () => {
+        setLoading(true);
+        setError(null);
+        try {
+            const res = await fetch(url, { cache: "no-store" });
+            const data = await res.json().catch(() => null);
+            if (!res.ok) {
+                setError(data?.error || "Failed to load the exam rules.");
+                return;
+            }
+            const next: ExamRules = {
+                cameraProctoring: data?.cameraProctoring !== false,
+                fullscreenLockdown: data?.fullscreenLockdown !== false,
+                minSecondsPerQuestion: Number.isInteger(data?.minSecondsPerQuestion) ? data.minSecondsPerQuestion : 5,
+                showSolutions: data?.showSolutions === true,
+            };
+            setRules(next);
+            setSecondsText(String(next.minSecondsPerQuestion));
+        } catch (err) {
+            console.error(err);
+            setError("Network error. Please check your connection and try again.");
+        } finally {
+            setLoading(false);
+        }
+    }, [url]);
+
+    useEffect(() => {
+        load();
+    }, [load]);
+
+    useEffect(() => {
+        const onKey = (e: KeyboardEvent) => {
+            if (e.key === "Escape" && !saving) onClose();
+        };
+        window.addEventListener("keydown", onKey);
+        return () => window.removeEventListener("keydown", onKey);
+    }, [saving, onClose]);
+
+    const seconds = /^\d{1,3}$/.test(secondsText.trim()) ? Number(secondsText.trim()) : NaN;
+    const secondsError = !Number.isInteger(seconds) || seconds < 0 || seconds > 120 ? "Enter a whole number from 0 to 120." : null;
+
+    const update = (patch: Partial<ExamRules>) => {
+        setSaved(false);
+        setRules(prev => (prev ? { ...prev, ...patch } : prev));
+    };
+
+    const handleSave = async (e: React.FormEvent) => {
+        e.preventDefault();
+        if (!rules || secondsError) return;
+        setSaving(true);
+        setError(null);
+        setSaved(false);
+        try {
+            const res = await fetch(url, {
+                method: "PUT",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ ...rules, minSecondsPerQuestion: seconds }),
+            });
+            const data = await res.json().catch(() => null);
+            if (!res.ok) {
+                setError(data?.error || "Failed to save the exam rules.");
+                return;
+            }
+            if (data && typeof data === "object") {
+                const next: ExamRules = {
+                    cameraProctoring: data.cameraProctoring !== false,
+                    fullscreenLockdown: data.fullscreenLockdown !== false,
+                    minSecondsPerQuestion: Number.isInteger(data.minSecondsPerQuestion) ? data.minSecondsPerQuestion : seconds,
+                    showSolutions: data.showSolutions === true,
+                };
+                setRules(next);
+                setSecondsText(String(next.minSecondsPerQuestion));
+            }
+            setSaved(true);
+        } catch (err) {
+            console.error(err);
+            setError("Network error. Please check your connection and try again.");
+        } finally {
+            setSaving(false);
+        }
+    };
+
+    return (
+        <div className="fixed inset-0 z-[999] flex items-center justify-center p-4 sm:p-6">
+            <div className="absolute inset-0 bg-black/40 backdrop-blur-sm" onClick={() => !saving && onClose()} />
+            <div
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby="exam-rules-title"
+                className="relative bg-white rounded-3xl shadow-2xl w-full max-w-lg overflow-hidden flex flex-col max-h-[90vh]"
+            >
+                <div className="flex items-start justify-between gap-4 p-6 border-b border-gray-100 bg-gray-50/50">
+                    <div className="min-w-0">
+                        <h2 id="exam-rules-title" className="text-xl font-bold text-gray-900">Exam rules</h2>
+                        <p className="text-sm text-gray-500 mt-0.5 truncate" title={assessment.title}>{assessment.title}</p>
+                    </div>
+                    <button
+                        type="button"
+                        onClick={() => !saving && onClose()}
+                        aria-label="Close"
+                        className="p-2 text-gray-400 hover:text-gray-600 hover:bg-gray-100 rounded-xl transition-all"
+                    >
+                        <X className="w-5 h-5" />
+                    </button>
+                </div>
+
+                <div className="p-6 overflow-y-auto">
+                    {loading ? (
+                        <div className="flex items-center justify-center h-40" aria-busy="true" aria-label="Loading exam rules">
+                            <Loader2 className="w-6 h-6 text-indigo-600 animate-spin" />
+                        </div>
+                    ) : !rules ? (
+                        <div className="space-y-3">
+                            <div role="alert" className="flex items-start gap-2 p-3 rounded-xl bg-rose-50 border border-rose-100 text-sm text-rose-700">
+                                <CircleAlert className="w-4 h-4 mt-0.5 flex-shrink-0" />
+                                <span>{error || "Failed to load the exam rules."}</span>
+                            </div>
+                            <button
+                                type="button"
+                                onClick={load}
+                                className="px-4 py-2 text-sm font-bold text-gray-600 bg-white border border-gray-200 rounded-xl hover:bg-gray-50 transition-all"
+                            >
+                                Try again
+                            </button>
+                        </div>
+                    ) : (
+                        <form id="exam-rules-form" onSubmit={handleSave} noValidate className="space-y-2">
+                            <div className="divide-y divide-gray-100">
+                                <RuleToggle
+                                    id="rule-camera"
+                                    label="Camera & microphone proctoring"
+                                    description="Students must allow the camera and microphone; face and phone detection run during the test."
+                                    checked={rules.cameraProctoring}
+                                    disabled={saving}
+                                    onChange={v => update({ cameraProctoring: v })}
+                                />
+                                <RuleToggle
+                                    id="rule-fullscreen"
+                                    label="Fullscreen lockdown"
+                                    description="The test runs in fullscreen; leaving fullscreen, switching tabs or copying is flagged."
+                                    checked={rules.fullscreenLockdown}
+                                    disabled={saving}
+                                    onChange={v => update({ fullscreenLockdown: v })}
+                                />
+                                <RuleToggle
+                                    id="rule-solutions"
+                                    label="Show answers & solutions after submit"
+                                    description="After submitting, students see the correct option and the step-by-step solution (if uploaded) for every question."
+                                    checked={rules.showSolutions}
+                                    disabled={saving}
+                                    onChange={v => update({ showSolutions: v })}
+                                />
+                                <div className="py-3 space-y-1.5">
+                                    <label htmlFor="rule-seconds" className="text-sm font-bold text-gray-800 block">
+                                        Minimum seconds per question (0 = off)
+                                    </label>
+                                    <input
+                                        id="rule-seconds"
+                                        type="number"
+                                        inputMode="numeric"
+                                        min={0}
+                                        max={120}
+                                        step={1}
+                                        value={secondsText}
+                                        disabled={saving}
+                                        onChange={e => {
+                                            setSaved(false);
+                                            setSecondsText(e.target.value);
+                                        }}
+                                        aria-invalid={!!secondsError}
+                                        aria-describedby="rule-seconds-help"
+                                        className={`w-32 px-4 py-2.5 border rounded-xl text-sm text-gray-900 focus:ring-2 focus:ring-indigo-500 focus:border-transparent outline-none transition-all ${secondsError ? "border-rose-300" : "border-gray-200"}`}
+                                    />
+                                    <p id="rule-seconds-help" className={`text-xs ${secondsError ? "text-rose-600" : "text-gray-500"}`}>
+                                        {secondsError || "How long a student must stay on a question before moving to another one."}
+                                    </p>
+                                </div>
+                            </div>
+
+                            {error && (
+                                <div role="alert" className="flex items-start gap-2 p-3 rounded-xl bg-rose-50 border border-rose-100 text-sm text-rose-700">
+                                    <CircleAlert className="w-4 h-4 mt-0.5 flex-shrink-0" />
+                                    <span>{error}</span>
+                                </div>
+                            )}
+                            {saved && (
+                                <p role="status" className="flex items-center gap-2 p-3 rounded-xl bg-emerald-50 border border-emerald-100 text-sm text-emerald-700">
+                                    <CheckCircle2 className="w-4 h-4 flex-shrink-0" />
+                                    Exam rules saved. They apply to students who start the test from now on.
+                                </p>
+                            )}
+                        </form>
+                    )}
+                </div>
+
+                <div className="p-6 border-t border-gray-100 bg-gray-50 flex items-center justify-end gap-3 rounded-b-3xl">
+                    <button
+                        type="button"
+                        onClick={onClose}
+                        disabled={saving}
+                        className="px-5 py-2.5 text-sm font-bold text-gray-600 bg-white border border-gray-200 rounded-xl hover:bg-gray-50 transition-all focus:outline-none"
+                    >
+                        {saved ? "Done" : "Cancel"}
+                    </button>
+                    <button
+                        type="submit"
+                        form="exam-rules-form"
+                        disabled={saving || loading || !rules || !!secondsError}
+                        className="flex items-center gap-2 px-6 py-2.5 text-sm font-bold text-white bg-indigo-600 rounded-xl hover:bg-indigo-700 transition-all shadow-md shadow-indigo-200 focus:outline-none disabled:opacity-60"
+                    >
+                        {saving && <Loader2 className="w-4 h-4 animate-spin" />}
+                        {saving ? "Saving..." : "Save rules"}
+                    </button>
+                </div>
+            </div>
+        </div>
+    );
+}
+
 export default function AdminAssessments() {
     const [assessments, setAssessments] = useState<Assessment[]>([]);
     const [dynamicColleges, setDynamicColleges] = useState<string[]>([]);
@@ -34,7 +310,9 @@ export default function AdminAssessments() {
     const [loading, setLoading] = useState(true);
     const [isModalOpen, setIsModalOpen] = useState(false);
     const [saving, setSaving] = useState(false);
-    
+    const [rulesFor, setRulesFor] = useState<Assessment | null>(null);
+    const closeRules = useCallback(() => setRulesFor(null), []);
+
     // Form state
     const [editingId, setEditingId] = useState<number | null>(null);
     const [formData, setFormData] = useState({
@@ -247,8 +525,18 @@ export default function AdminAssessments() {
                             <div className="mt-6 pt-4 border-t border-gray-100 flex items-center justify-between">
                                 <span className="text-[10px] font-bold text-gray-400 uppercase">ID: {a.id}</span>
                                 <div className="flex items-center gap-1">
+                                    <button
+                                        type="button"
+                                        onClick={() => setRulesFor(a)}
+                                        className="flex items-center gap-1.5 px-2.5 py-2 bg-gray-50 hover:bg-indigo-50 rounded-lg text-xs font-bold text-gray-500 hover:text-indigo-600 transition-all focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+                                        title="Exam rules: proctoring, lockdown, timing, solutions"
+                                    >
+                                        <SlidersHorizontal className="w-4 h-4" aria-hidden="true" />
+                                        Exam rules
+                                    </button>
                                     <button 
                                         onClick={() => handleOpenEdit(a)}
+                                        aria-label={`Edit ${a.title}`}
                                         className="p-2 bg-gray-50 hover:bg-indigo-50 rounded-lg text-gray-400 hover:text-indigo-600 transition-all focus:outline-none"
                                         title="Edit Assessment"
                                     >
@@ -256,6 +544,7 @@ export default function AdminAssessments() {
                                     </button>
                                     <button 
                                         onClick={() => handleDelete(a.id)}
+                                        aria-label={`Delete ${a.title}`}
                                         className="p-2 bg-gray-50 hover:bg-rose-50 rounded-lg text-gray-400 hover:text-rose-600 transition-all focus:outline-none"
                                         title="Delete Assessment"
                                     >
@@ -278,6 +567,8 @@ export default function AdminAssessments() {
                     </button>
                 </div>
             )}
+
+            {rulesFor && <ExamRulesModal assessment={rulesFor} onClose={closeRules} />}
 
             {/* Create/Edit Modal */}
             {isModalOpen && (

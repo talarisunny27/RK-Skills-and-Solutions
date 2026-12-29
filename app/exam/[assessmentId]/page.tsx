@@ -2,14 +2,44 @@
 
 import { useState, useEffect, useLayoutEffect, useCallback, useRef } from "react";
 import { useParams, useRouter } from "next/navigation";
-import { ExamQuestion, ExamSubmitResponse } from "@/app/lib/types";
+import { ExamQuestion, ExamSettings, ExamSubmitResponse, MyExamResult, QuestionResult, SectionResult } from "@/app/lib/types";
 import { useUser } from "@clerk/nextjs";
 import {
     Clock, CheckCircle2, AlertCircle, X, ChevronLeft, ChevronRight,
-    Bookmark, Trash2, Send, Trophy, Target, ListChecks, Video, ShieldAlert
+    Bookmark, Trash2, Send, Trophy, Target, ListChecks, Video, ShieldAlert,
+    Printer, Lightbulb, TrendingUp, TrendingDown, ClipboardCheck
 } from "lucide-react";
 
 type QuestionStatus = "not-visited" | "not-answered" | "answered" | "marked" | "answered-marked";
+
+// Used until /info answers, and whenever it fails or comes from an older backend without settings:
+// the strictest rules, i.e. today's behaviour.
+const STRICT_SETTINGS: ExamSettings = {
+    cameraProctoring: true,
+    fullscreenLockdown: true,
+    minSecondsPerQuestion: 5,
+    showSolutions: false,
+};
+
+function normalizeSettings(raw: any): ExamSettings {
+    if (!raw || typeof raw !== "object") return STRICT_SETTINGS;
+    const secs = Number(raw.minSecondsPerQuestion);
+    return {
+        cameraProctoring: typeof raw.cameraProctoring === "boolean" ? raw.cameraProctoring : true,
+        fullscreenLockdown: typeof raw.fullscreenLockdown === "boolean" ? raw.fullscreenLockdown : true,
+        minSecondsPerQuestion: Number.isFinite(secs) ? Math.min(120, Math.max(0, Math.round(secs))) : 5,
+        showSolutions: raw.showSolutions === true,
+    };
+}
+
+/** iPhone Safari (and some embedded browsers) can't put a page in fullscreen at all. */
+function fullscreenAvailable(): boolean {
+    return typeof document !== "undefined"
+        && document.fullscreenEnabled === true
+        && typeof document.documentElement.requestFullscreen === "function";
+}
+
+const MARKS_PER_QUESTION = 10;
 
 function formatTime(secs: number) {
     const m = Math.floor(secs / 60).toString().padStart(2, "0");
@@ -66,6 +96,20 @@ export default function ExamPage() {
     const [navBlockedMessage, setNavBlockedMessage] = useState<string | null>(null);
     const [sessionEnded, setSessionEnded] = useState(false);
 
+    // Per-exam rules from /info (strict defaults until it answers or if it fails).
+    const [settings, setSettings] = useState<ExamSettings>(STRICT_SETTINGS);
+    const settingsRef = useRef<ExamSettings>(STRICT_SETTINGS);
+    const [infoLoaded, setInfoLoaded] = useState(false);
+    const [examTitle, setExamTitle] = useState<string | null>(null);
+    const [programCode, setProgramCode] = useState<string | null>(null);
+    // True only when fullscreen lockdown is on AND this browser can do fullscreen; decided at start.
+    const fullscreenEnforcedRef = useRef(false);
+    // Results: "submit" = just submitted here, "saved" = loaded from my-result.
+    const [resultSource, setResultSource] = useState<"submit" | "saved">("submit");
+    const [answersAvailable, setAnswersAvailable] = useState(true);
+    const [alreadySubmitted, setAlreadySubmitted] = useState<string | null>(null);
+    const [loadingLabel, setLoadingLabel] = useState("Loading questions...");
+
     const timerRef = useRef<NodeJS.Timeout | null>(null);
     // Long-lived callbacks (timer, phone detection) must submit the CURRENT answers, not the ones
     // captured when the exam started, so they go through these refs instead of closing over state.
@@ -107,25 +151,33 @@ export default function ExamPage() {
     const startExam = useCallback(async () => {
         setProctorError(null);
         setStarting(true);
+        const rules = settingsRef.current;
+        // Devices that can't do fullscreen at all (e.g. iPhone Safari) keep the tab-switch/copy
+        // flags but must never get the fullscreen-exit auto-submit countdown.
+        fullscreenEnforcedRef.current = rules.fullscreenLockdown && fullscreenAvailable();
 
         // Fullscreen must be requested first, synchronously off the click's user
         // activation — any awaited call (camera permission, network) before it
         // causes browsers to silently reject requestFullscreen().
-        try {
-            await document.documentElement.requestFullscreen();
-        } catch {
-            // some browsers may still block programmatic fullscreen; the lockdown
-            // effect below detects this and forces the resume/auto-submit flow
+        if (fullscreenEnforcedRef.current) {
+            try {
+                await document.documentElement.requestFullscreen();
+            } catch {
+                // some browsers may still block programmatic fullscreen; the lockdown
+                // effect below detects this and forces the resume/auto-submit flow
+            }
         }
 
-        try {
-            const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
-            streamRef.current = stream;
-        } catch {
-            setProctorError("Camera and microphone access is required to start the exam. Please allow access and try again.");
-            if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
-            setStarting(false);
-            return;
+        if (rules.cameraProctoring) {
+            try {
+                const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+                streamRef.current = stream;
+            } catch {
+                setProctorError("Camera and microphone access is required to start the exam. Please allow access and try again.");
+                if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+                setStarting(false);
+                return;
+            }
         }
         try {
             const res = await fetch(`/api/exam/${assessmentId}/session/start`, { method: "POST" });
@@ -151,10 +203,14 @@ export default function ExamPage() {
     // Exam lockdown: block copy/paste, devtools shortcuts, tab-switch, back navigation, and enforce fullscreen
     useEffect(() => {
         if (phase !== "exam") return;
+        // Exam rules: lockdown off → no fullscreen and no lockdown listeners at all.
+        if (!settings.fullscreenLockdown) return;
+        const enforceFullscreen = fullscreenEnforcedRef.current;
 
         // If fullscreen didn't actually engage (browser silently blocked it), don't
         // let the exam run unprotected — kick off the same resume/auto-submit flow.
-        if (!document.fullscreenElement) {
+        // Only where fullscreen is possible at all; elsewhere this would auto-submit within seconds.
+        if (enforceFullscreen && !document.fullscreenElement) {
             registerViolation("Fullscreen could not be enabled.");
             setFullscreenExitCountdown(FULLSCREEN_GRACE_SECONDS);
         }
@@ -179,6 +235,7 @@ export default function ExamPage() {
         const handleBlur = () => registerViolation("Exam window lost focus.");
 
         const handleFullscreenChange = () => {
+            if (!enforceFullscreen) return;
             if (!document.fullscreenElement) {
                 registerViolation("Fullscreen was exited.");
                 setFullscreenExitCountdown(FULLSCREEN_GRACE_SECONDS);
@@ -221,7 +278,18 @@ export default function ExamPage() {
             window.removeEventListener("beforeunload", handleBeforeUnload);
             window.removeEventListener("popstate", handlePopState);
         };
-    }, [phase, registerViolation]);
+    }, [phase, registerViolation, settings.fullscreenLockdown]);
+
+    // Without lockdown, still warn before an accidental refresh/close (it would lose the answers).
+    useEffect(() => {
+        if (phase !== "exam" || settings.fullscreenLockdown) return;
+        const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+            e.preventDefault();
+            e.returnValue = "";
+        };
+        window.addEventListener("beforeunload", handleBeforeUnload);
+        return () => window.removeEventListener("beforeunload", handleBeforeUnload);
+    }, [phase, settings.fullscreenLockdown]);
 
     // Fullscreen was exited (e.g. Esc key, which browsers always allow and cannot be
     // blocked) — give the student a short grace window to resume, then auto-submit.
@@ -287,7 +355,7 @@ export default function ExamPage() {
     // blurry/misaligned frame, e.g. blinking or a brief head turn).
     const faceStatusRef = useRef<"ok" | "no-face" | "multi-face">("ok");
     useEffect(() => {
-        if (phase !== "exam") return;
+        if (phase !== "exam" || !settings.cameraProctoring) return;
         let cancelled = false;
         let intervalId: ReturnType<typeof setInterval> | undefined;
         let noFaceStreak = 0;
@@ -333,14 +401,14 @@ export default function ExamPage() {
             if (intervalId) clearInterval(intervalId);
             faceStatusRef.current = "ok";
         };
-    }, [phase, registerViolation]);
+    }, [phase, registerViolation, settings.cameraProctoring]);
 
     // Mobile-phone detection: runs an object-detection model on the same camera feed
     // to catch a phone being held up in frame (e.g. to photograph the screen or notes).
     // A phone physically photographing the monitor from outside the browser can't be
     // detected by any web page — this only catches the phone appearing in view.
     useEffect(() => {
-        if (phase !== "exam") return;
+        if (phase !== "exam" || !settings.cameraProctoring) return;
         let cancelled = false;
         let intervalId: ReturnType<typeof setInterval> | undefined;
         let phoneStreak = 0;
@@ -378,33 +446,73 @@ export default function ExamPage() {
             if (intervalId) clearInterval(intervalId);
         };
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [phase, registerViolation]);
+    }, [phase, registerViolation, settings.cameraProctoring]);
 
-    // Fetch questions
+    // The student's stored attempt (analysis report): "View your result" and /exam/{id}?view=result.
+    const loadMyResult = useCallback(async () => {
+        setLoading(true);
+        setError(null);
+        setAlreadySubmitted(null);
+        try {
+            const res = await fetch(`/api/exam/${assessmentId}/my-result`, { cache: "no-store" });
+            const data = await res.json().catch(() => null);
+            if (!res.ok || !data) {
+                setError(data?.error || "Couldn't load your result. Please try again.");
+                return;
+            }
+            const saved = data as MyExamResult;
+            if (Array.isArray(saved.questions)) setQuestions(saved.questions);
+            setAnswersAvailable(saved.answersAvailable !== false);
+            setResultSource("saved");
+            setResult(saved);
+            setPhase("results");
+        } catch {
+            setError("Couldn't load your result. Please try again.");
+        } finally {
+            setLoading(false);
+        }
+    }, [assessmentId]);
+
+    // Fetch questions (or, with ?view=result, the stored result) and the exam info + rules
     useEffect(() => {
-        fetch(`/api/exam/${assessmentId}/questions`)
-            .then(async r => {
-                const data = await r.json().catch(() => null);
-                if (!r.ok) {
-                    setError(data?.error || "Failed to load questions.");
+        const viewResult = new URLSearchParams(window.location.search).get("view") === "result";
+        if (viewResult) {
+            setLoadingLabel("Loading your result...");
+            loadMyResult();
+        } else {
+            fetch(`/api/exam/${assessmentId}/questions`)
+                .then(async r => {
+                    const data = await r.json().catch(() => null);
+                    if (!r.ok) {
+                        // 409 = this one-attempt exam was already submitted: offer the result instead of a dead end.
+                        if (r.status === 409) setAlreadySubmitted(data?.error || "You have already submitted this exam.");
+                        else setError(data?.error || "Failed to load questions.");
+                        setLoading(false);
+                        return;
+                    }
+                    setQuestions(Array.isArray(data) ? data : []);
                     setLoading(false);
-                    return;
-                }
-                setQuestions(Array.isArray(data) ? data : []);
-                setLoading(false);
-            })
-            .catch(() => { setError("Failed to load questions."); setLoading(false); });
+                })
+                .catch(() => { setError("Failed to load questions."); setLoading(false); });
+        }
 
-        // Fetch assessment duration
+        // Fetch assessment duration, title and per-exam rules
         fetch(`/api/exam/${assessmentId}/info`)
             .then(r => (r.ok ? r.json() : null))
             .then((data: any) => {
                 if (typeof data?.duration === "number" && data.duration > 0) setDurationMinutes(data.duration);
+                if (typeof data?.title === "string" && data.title) setExamTitle(data.title);
                 if (typeof data?.programCode === "string" && data.programCode) {
+                    setProgramCode(data.programCode);
                     setBackHref(`/programs/${encodeURIComponent(data.programCode)}`);
                 }
-            }).catch(() => {});
-    }, [assessmentId]);
+                const rules = data ? normalizeSettings(data.settings) : STRICT_SETTINGS;
+                settingsRef.current = rules;
+                setSettings(rules);
+            })
+            .catch(() => {})
+            .finally(() => setInfoLoaded(true));
+    }, [assessmentId, loadMyResult]);
 
     // Exam timer. Counts down to a fixed wall-clock deadline (set once when the exam starts), so a
     // throttled background tab or a failed submit cannot stretch or reset the exam time. When time is up
@@ -439,14 +547,15 @@ export default function ExamPage() {
     const currentQ = questions[currentIdx];
     const currentSection = currentQ?.section;
 
-    const NAV_COOLDOWN_MS = 5000;
+    // Per-exam rule; 0 = no cooldown and no "Please wait" message.
+    const NAV_COOLDOWN_MS = settings.minSecondsPerQuestion * 1000;
     const lastNavAtRef = useRef<number>(0);
     const navBlockedTimeoutRef = useRef<NodeJS.Timeout | null>(null);
 
     const canNavigate = useCallback(() => {
         const now = Date.now();
         const elapsed = now - lastNavAtRef.current;
-        if (elapsed < NAV_COOLDOWN_MS) {
+        if (NAV_COOLDOWN_MS > 0 && elapsed < NAV_COOLDOWN_MS) {
             const remaining = Math.ceil((NAV_COOLDOWN_MS - elapsed) / 1000);
             setNavBlockedMessage(`Please wait ${remaining}s before moving to another question.`);
             if (navBlockedTimeoutRef.current) clearTimeout(navBlockedTimeoutRef.current);
@@ -455,7 +564,7 @@ export default function ExamPage() {
         }
         lastNavAtRef.current = now;
         return true;
-    }, []);
+    }, [NAV_COOLDOWN_MS]);
 
     const goTo = (idx: number) => {
         if (idx === currentIdx) return;
@@ -551,7 +660,7 @@ export default function ExamPage() {
         <div className="fixed inset-0 bg-gray-50 flex items-center justify-center">
             <div className="text-center space-y-4">
                 <div className="w-12 h-12 border-4 border-indigo-600 border-t-transparent rounded-full animate-spin mx-auto" />
-                <p className="text-gray-500 font-medium">Loading questions...</p>
+                <p className="text-gray-500 font-medium">{loadingLabel}</p>
             </div>
         </div>
     );
@@ -566,6 +675,52 @@ export default function ExamPage() {
         </div>
     );
 
+    // One-attempt exam already submitted: offer the stored result instead of a dead end.
+    if (alreadySubmitted) return (
+        <div className="fixed inset-0 bg-gray-50 flex items-center justify-center p-4">
+            <div className="bg-white rounded-3xl shadow-xl max-w-sm w-full p-8 text-center space-y-4">
+                <div className="w-14 h-14 bg-emerald-100 rounded-2xl flex items-center justify-center mx-auto">
+                    <ClipboardCheck className="w-7 h-7 text-emerald-600" />
+                </div>
+                <h1 className="text-xl font-black text-gray-900">{alreadySubmitted}</h1>
+                <p className="text-sm text-gray-500">Only one attempt is allowed. You can open your analysis report any time.</p>
+                <div className="flex flex-col gap-3 pt-2">
+                    <button
+                        type="button"
+                        onClick={() => { setLoadingLabel("Loading your result..."); loadMyResult(); }}
+                        className="w-full py-3 bg-indigo-600 text-white rounded-xl font-black hover:bg-indigo-700 transition-all shadow-lg shadow-indigo-200"
+                    >
+                        View your result
+                    </button>
+                    <button
+                        type="button"
+                        onClick={() => router.push(backHref)}
+                        className="w-full py-3 border border-gray-200 rounded-xl font-bold text-gray-600 hover:bg-gray-50 transition-all"
+                    >
+                        Back
+                    </button>
+                </div>
+            </div>
+        </div>
+    );
+
+    // Results Screen: the analysis report (right after submitting, or a stored attempt).
+    if (phase === "results" && result) return (
+        <ExamReport
+            result={result}
+            questions={questions}
+            examTitle={examTitle || `Assessment #${assessmentId}`}
+            timeTakenSec={
+                resultSource === "submit" && examDeadlineRef.current !== null
+                    ? Math.max(0, Math.min(durationMinutes * 60, durationMinutes * 60 - timeLeft))
+                    : null
+            }
+            answersAvailable={answersAvailable}
+            backLabel={programCode ? "Back to exam hall" : "Back to assessments"}
+            onBack={() => router.push(backHref)}
+        />
+    );
+
     if (questions.length === 0) return (
         <div className="fixed inset-0 bg-gray-50 flex items-center justify-center">
             <div className="text-center space-y-4 max-w-sm">
@@ -577,31 +732,50 @@ export default function ExamPage() {
         </div>
     );
 
+    // Instructions follow the exam's rules.
+    const canFullscreenHere = fullscreenAvailable();
+    const instructionLines: string[] = [
+        `This test has ${questions.length} questions across ${sections.length} section(s).`,
+        `Time allowed: ${durationMinutes} minutes. The test auto-submits when time runs out.`,
+        "You can submit the test at any time using the Submit button.",
+        ...(programCode ? ["Only one attempt is allowed."] : []),
+        "Each correct answer carries 10 marks. No negative marking.",
+        "Use 'Mark & Next' to flag questions for review. Come back via the Question Palette.",
+        "You can change your answer any time before final submission.",
+        ...(settings.minSecondsPerQuestion > 0
+            ? [`Stay on each question for at least ${settings.minSecondsPerQuestion} seconds before moving to another one.`]
+            : []),
+        "Do not refresh or close the browser during the exam.",
+        settings.cameraProctoring
+            ? (settings.fullscreenLockdown && canFullscreenHere
+                ? "The exam runs in fullscreen with camera and microphone monitoring. Switching tabs, copying, or exiting fullscreen will be flagged."
+                : "Your camera and microphone are monitored during the exam.")
+            : "No camera or microphone is needed for this test.",
+        ...(settings.fullscreenLockdown && !(settings.cameraProctoring && canFullscreenHere)
+            ? [canFullscreenHere
+                ? "The exam runs in fullscreen. Switching tabs, copying, or exiting fullscreen will be flagged."
+                : "Switching tabs or copying will be flagged."]
+            : []),
+        ...(settings.showSolutions ? ["Step-by-step solutions are shown after you submit."] : []),
+    ];
+
     // Instructions Screen
     if (phase === "instructions") return (
-        <div className="fixed inset-0 bg-gray-50 flex items-center justify-center p-4">
-            <div className="bg-white rounded-3xl shadow-xl max-w-lg w-full p-8 space-y-6">
+        <div className="fixed inset-0 bg-gray-50 flex items-center justify-center p-4 overflow-y-auto">
+            <div className="bg-white rounded-3xl shadow-xl max-w-lg w-full p-8 space-y-6 my-auto">
                 <div className="flex items-center gap-3">
                     <div className="w-12 h-12 bg-indigo-600 rounded-2xl flex items-center justify-center">
                         <ListChecks className="w-6 h-6 text-white" />
                     </div>
                     <div>
                         <h1 className="text-xl font-black text-gray-900">Instructions</h1>
-                        <p className="text-sm text-gray-500">Read before starting</p>
+                        <p className="text-sm text-gray-500">{examTitle ? `${examTitle} · ` : ""}Read before starting</p>
                     </div>
                 </div>
                 <ul className="space-y-3 text-sm text-gray-600">
-                    {[
-                        `This test has ${questions.length} questions across ${sections.length} section(s).`,
-                        `Time allowed: ${durationMinutes} minutes. The test auto-submits when time runs out.`,
-                        "Each correct answer carries 10 marks. No negative marking.",
-                        "Use 'Mark & Next' to flag questions for review. Come back via the Question Palette.",
-                        "You can change your answer any time before final submission.",
-                        "Do not refresh or close the browser during the exam.",
-                        "The exam runs in fullscreen with camera and microphone monitoring. Switching tabs, copying, or exiting fullscreen will be flagged.",
-                    ].map((text, i) => (
+                    {instructionLines.map((text, i) => (
                         <li key={i} className="flex items-start gap-2">
-                            <span className="flex-shrink-0 w-5 h-5 rounded-full bg-indigo-50 text-indigo-600 flex items-center justify-center text-[10px] font-black mt-0.5">{i + 1}</span>
+                            <span className="flex-shrink-0 w-5 h-5 rounded-full bg-indigo-50 text-indigo-600 flex items-center justify-center text-xs font-black mt-0.5">{i + 1}</span>
                             {text}
                         </li>
                     ))}
@@ -616,119 +790,15 @@ export default function ExamPage() {
                     <button onClick={() => router.push(backHref)} className="flex-1 py-3 border border-gray-200 rounded-xl font-bold text-gray-600 hover:bg-gray-50 transition-all">Cancel</button>
                     <button
                         onClick={startExam}
-                        disabled={starting}
+                        disabled={starting || !infoLoaded}
                         className="flex-1 py-3 bg-indigo-600 text-white rounded-xl font-black hover:bg-indigo-700 transition-all shadow-lg shadow-indigo-200 disabled:opacity-60"
                     >
-                        {starting ? "Requesting access…" : "Start Exam →"}
+                        {!infoLoaded
+                            ? "Loading exam rules…"
+                            : starting
+                                ? (settings.cameraProctoring ? "Requesting access…" : "Starting…")
+                                : "Start Exam →"}
                     </button>
-                </div>
-            </div>
-        </div>
-    );
-
-    // Results Screen
-    if (phase === "results" && result) return (
-        <div className="fixed inset-0 bg-gray-50 flex flex-col p-4 sm:p-6 overflow-y-auto w-full z-50">
-            <div className="max-w-4xl w-full mx-auto space-y-6 max-h-full">
-                {/* Summary Score Card */}
-                <div className="bg-white rounded-3xl shadow-xl w-full p-8 text-center border-t-8 border-indigo-600">
-                    <div className={`w-20 h-20 rounded-full mx-auto flex items-center justify-center ${parseInt(result.percentage) >= 50 ? "bg-emerald-100" : "bg-rose-100"}`}>
-                        <Trophy className={`w-10 h-10 ${parseInt(result.percentage) >= 50 ? "text-emerald-600" : "text-rose-500"}`} />
-                    </div>
-                    <div className="mt-4">
-                        <h2 className="text-4xl font-black text-gray-900">{result.percentage}</h2>
-                        <p className="text-gray-500 font-medium mt-1">Total Score: {result.score} marks</p>
-                    </div>
-                    
-                    <div className="grid grid-cols-3 gap-3 mt-8">
-                        {[
-                            { label: "Correct", value: result.rightAnswers, color: "text-emerald-600 bg-emerald-50" },
-                            { label: "Wrong", value: result.wrongAnswers, color: "text-rose-600 bg-rose-50" },
-                            { label: "Total", value: result.totalQuestions, color: "text-indigo-600 bg-indigo-50" },
-                        ].map(s => (
-                            <div key={s.label} className={`rounded-2xl p-4 ${s.color}`}>
-                                <p className="text-3xl font-black">{s.value}</p>
-                                <p className="text-xs font-bold mt-1 opacity-70 uppercase tracking-widest">{s.label}</p>
-                            </div>
-                        ))}
-                    </div>
-
-                    <div className="flex gap-4 mt-8">
-                        <button onClick={() => router.push(backHref)} className="flex-1 py-4 border-2 border-gray-200 rounded-2xl font-bold text-gray-600 hover:bg-gray-50 hover:border-gray-300 transition-all">Back to Dashboard</button>
-                    </div>
-                </div>
-
-                {/* Detailed Review Section */}
-                <div className="bg-white rounded-3xl shadow-xl p-8">
-                    <div className="flex items-center gap-3 mb-8">
-                        <div className="w-12 h-12 bg-indigo-50 rounded-2xl flex items-center justify-center">
-                            <ListChecks className="w-6 h-6 text-indigo-600" />
-                        </div>
-                        <div>
-                            <h3 className="text-2xl font-black text-gray-900">Answer Review</h3>
-                            <p className="text-sm text-gray-500 font-medium">Verify your answers against the correct solutions</p>
-                        </div>
-                    </div>
-
-                    <div className="space-y-6">
-                        {questions.map((q, i) => {
-                            // Find the result matching this question in the backend response
-                            const qRes = result.results?.find(r => r.questionId === q.id);
-                            if (!qRes) return null;
-
-                            return (
-                                <div key={q.id} className="border border-gray-200 rounded-2xl p-6 bg-gray-50/50">
-                                    <div className="flex gap-4 items-start">
-                                        <div className={`w-8 h-8 rounded-full flex items-center justify-center flex-shrink-0 font-bold text-sm ${qRes.isCorrect ? "bg-emerald-100 text-emerald-700" : (qRes.userAnswer ? "bg-rose-100 text-rose-700" : "bg-gray-200 text-gray-600")}`}>
-                                            {i + 1}
-                                        </div>
-                                        <div className="flex-1 space-y-4">
-                                            <p className="font-semibold text-gray-900">{q.text}</p>
-                                            
-                                            <div className="grid sm:grid-cols-2 gap-3">
-                                                {[
-                                                    { key: "A", val: q.optionA },
-                                                    { key: "B", val: q.optionB },
-                                                    { key: "C", val: q.optionC },
-                                                    { key: "D", val: q.optionD },
-                                                ].map(opt => {
-                                                    const isCorrectAns = qRes.correctAnswer.trim().toUpperCase() === opt.key;
-                                                    const isUserAns = qRes.userAnswer?.trim().toUpperCase() === opt.key;
-
-                                                    let containerStyle = "border-gray-200 bg-white";
-                                                    let icon = null;
-
-                                                    if (isCorrectAns) {
-                                                        containerStyle = "border-emerald-500 bg-emerald-50 shadow-sm ring-1 ring-emerald-500";
-                                                        icon = <CheckCircle2 className="w-5 h-5 text-emerald-600" />;
-                                                    } else if (isUserAns && !isCorrectAns) {
-                                                        containerStyle = "border-rose-400 bg-rose-50";
-                                                        icon = <X className="w-5 h-5 text-rose-500" />;
-                                                    }
-
-                                                    return (
-                                                        <div key={opt.key} className={`flex items-center justify-between p-4 rounded-xl border transition-all ${containerStyle}`}>
-                                                            <div className="flex items-center gap-3">
-                                                                <span className="font-bold text-sm text-gray-500 w-5">{opt.key}.</span>
-                                                                <span className={isCorrectAns ? "font-semibold text-emerald-900" : isUserAns ? "font-medium text-rose-900" : "text-gray-700"}>{opt.val}</span>
-                                                            </div>
-                                                            {icon}
-                                                        </div>
-                                                    )
-                                                })}
-                                            </div>
-
-                                            {!qRes.userAnswer && (
-                                                <div className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-gray-200 text-gray-600 rounded-lg text-xs font-bold">
-                                                    <AlertCircle className="w-3.5 h-3.5" /> Not Answered
-                                                </div>
-                                            )}
-                                        </div>
-                                    </div>
-                                </div>
-                            );
-                        })}
-                    </div>
                 </div>
             </div>
         </div>
@@ -741,13 +811,15 @@ export default function ExamPage() {
 
     return (
         <div className="fixed inset-0 flex flex-col bg-gray-50 overflow-hidden select-none">
-            {/* Camera preview */}
-            <div className="fixed bottom-4 right-4 z-40 w-32 h-24 rounded-xl overflow-hidden border-2 border-indigo-500 shadow-lg bg-black">
-                <video ref={videoRef} autoPlay muted playsInline className="w-full h-full object-cover" />
-                <div className="absolute top-1 left-1 flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-black/60 text-[9px] font-bold text-white">
-                    <Video className="w-2.5 h-2.5 text-rose-400" /> REC
+            {/* Camera preview (only when this exam uses camera proctoring) */}
+            {settings.cameraProctoring && (
+                <div className="fixed bottom-4 right-4 z-40 w-32 h-24 rounded-xl overflow-hidden border-2 border-indigo-500 shadow-lg bg-black">
+                    <video ref={videoRef} autoPlay muted playsInline className="w-full h-full object-cover" />
+                    <div className="absolute top-1 left-1 flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-black/60 text-[9px] font-bold text-white">
+                        <Video className="w-2.5 h-2.5 text-rose-400" /> REC
+                    </div>
                 </div>
-            </div>
+            )}
 
             {/* Violation banner */}
             {violationMessage && (
@@ -772,7 +844,7 @@ export default function ExamPage() {
                         <span className="text-white font-black text-xs">RK</span>
                     </div>
                     <div className="min-w-0">
-                        <p className="text-sm font-black text-gray-900 truncate">Assessment #{assessmentId}</p>
+                        <p className="text-sm font-black text-gray-900 truncate">{examTitle || `Assessment #${assessmentId}`}</p>
                         <p className="text-[10px] text-gray-400 hidden sm:block">{questions.length} Questions • {sections.length} Sections</p>
                     </div>
                 </div>
@@ -1048,6 +1120,382 @@ export default function ExamPage() {
                     </div>
                 </div>
             )}
+        </div>
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Analysis report: shown right after submitting and for a stored attempt (my-result).
+// ---------------------------------------------------------------------------------------------
+
+type ReviewFilter = "all" | "correct" | "wrong" | "unanswered";
+
+interface ExamReportProps {
+    result: ExamSubmitResponse;
+    questions: ExamQuestion[];
+    examTitle: string;
+    /** Seconds from exam start to submit; null when unknown (stored attempts). */
+    timeTakenSec: number | null;
+    /** false for old attempts without stored answers: no section table / question review. */
+    answersAvailable: boolean;
+    backLabel: string;
+    onBack: () => void;
+}
+
+/** Percentage with one decimal; 0 when the denominator is 0. */
+function pct(n: number, d: number): number {
+    return d > 0 ? Math.round((n / d) * 1000) / 10 : 0;
+}
+
+function deriveSections(results: QuestionResult[], questions: ExamQuestion[]): SectionResult[] {
+    const byId = new Map(results.map(r => [r.questionId, r]));
+    const list = questions.length > 0
+        ? questions.map(q => ({ id: q.id, section: q.section }))
+        : results.map(r => ({ id: r.questionId, section: r.section || "General" }));
+    const order: string[] = [];
+    const map = new Map<string, SectionResult>();
+    for (const item of list) {
+        const r = byId.get(item.id);
+        const section = r?.section || item.section || "General";
+        let row = map.get(section);
+        if (!row) {
+            row = { section, total: 0, correct: 0, wrong: 0, unanswered: 0, score: 0 };
+            map.set(section, row);
+            order.push(section);
+        }
+        row.total += 1;
+        if (!r || !r.userAnswer) row.unanswered += 1;
+        else if (r.isCorrect) { row.correct += 1; row.score += MARKS_PER_QUESTION; }
+        else row.wrong += 1;
+    }
+    return order.map(s => map.get(s)!);
+}
+
+function ExamReport({ result, questions, examTitle, timeTakenSec, answersAvailable, backLabel, onBack }: ExamReportProps) {
+    const [filter, setFilter] = useState<ReviewFilter>("all");
+
+    const results = Array.isArray(result.results) ? result.results : [];
+    const byId = new Map(results.map(r => [r.questionId, r]));
+    const total = result.totalQuestions || questions.length;
+    const correct = result.rightAnswers ?? 0;
+    const wrong = result.wrongAnswers ?? 0;
+    const unanswered = typeof result.unanswered === "number" ? result.unanswered : Math.max(0, total - correct - wrong);
+    const attempted = correct + wrong;
+    const accuracy = attempted > 0 ? `${pct(correct, attempted)}%` : "—";
+    const totalMarks = total * MARKS_PER_QUESTION;
+    const percentValue = pct(correct, total);
+    const percentLabel = result.percentage || `${percentValue}%`;
+    const keyHidden = result.showSolutions === false || (results.length > 0 && results.some(r => !r.correctAnswer));
+
+    let submittedLabel: string | null = null;
+    if (result.submittedAt) {
+        const d = new Date(result.submittedAt);
+        if (!Number.isNaN(d.getTime())) submittedLabel = d.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+    }
+
+    const sectionRows = Array.isArray(result.sections) && result.sections.length > 0
+        ? result.sections
+        : deriveSections(results, questions);
+    let strongest: string | null = null;
+    let weakest: string | null = null;
+    if (answersAvailable && sectionRows.length >= 2) {
+        const scored = sectionRows.filter(s => s.total > 0).map(s => ({ s: s.section, p: pct(s.correct, s.total) }));
+        if (scored.length >= 2) {
+            const max = Math.max(...scored.map(x => x.p));
+            const min = Math.min(...scored.map(x => x.p));
+            if (max !== min) {
+                strongest = scored.find(x => x.p === max)!.s;
+                weakest = scored.find(x => x.p === min)!.s;
+            }
+        }
+    }
+
+    const items = questions.flatMap((q, i) => {
+        const r = byId.get(q.id);
+        if (!r) return [];
+        const status: Exclude<ReviewFilter, "all"> = !r.userAnswer ? "unanswered" : r.isCorrect ? "correct" : "wrong";
+        return [{ q, r, number: i + 1, status }];
+    });
+    const counts = {
+        all: items.length,
+        correct: items.filter(x => x.status === "correct").length,
+        wrong: items.filter(x => x.status === "wrong").length,
+        unanswered: items.filter(x => x.status === "unanswered").length,
+    };
+    const shown = filter === "all" ? items : items.filter(x => x.status === filter);
+
+    const stats: { label: string; value: string | number; color: string }[] = [
+        { label: "Correct", value: correct, color: "text-emerald-700 bg-emerald-50" },
+        { label: "Wrong", value: wrong, color: "text-rose-700 bg-rose-50" },
+        { label: "Unanswered", value: unanswered, color: "text-gray-700 bg-gray-100" },
+        { label: "Accuracy", value: accuracy, color: "text-indigo-700 bg-indigo-50" },
+        ...(timeTakenSec !== null ? [{ label: "Time taken", value: formatTime(timeTakenSec), color: "text-amber-700 bg-amber-50" }] : []),
+    ];
+
+    const cardClass = "bg-white rounded-3xl shadow-xl p-6 sm:p-8 print:shadow-none print:border print:border-gray-200 print:rounded-xl";
+
+    return (
+        <div className="fixed inset-0 z-50 w-full overflow-y-auto bg-gray-50 p-4 sm:p-6 [print-color-adjust:exact] [-webkit-print-color-adjust:exact] print:static print:inset-auto print:z-auto print:overflow-visible print:bg-white print:p-0">
+            <div className="mx-auto w-full max-w-4xl space-y-6">
+                {/* Summary */}
+                <section aria-labelledby="report-title" className={`${cardClass} border-t-8 border-indigo-600 print:break-inside-avoid`}>
+                    <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
+                        <div className="min-w-0">
+                            <p className="text-xs font-black uppercase tracking-[0.24em] text-indigo-600">Analysis report</p>
+                            <h1 id="report-title" className="mt-1 text-2xl sm:text-3xl font-black tracking-tight text-gray-950">{examTitle}</h1>
+                            {submittedLabel && <p className="mt-1 text-sm text-gray-500">Submitted on {submittedLabel}</p>}
+                        </div>
+                        <div className="flex flex-wrap gap-2 print:hidden">
+                            <button
+                                type="button"
+                                onClick={() => window.print()}
+                                className="inline-flex items-center gap-1.5 rounded-2xl border border-gray-200 bg-white px-4 py-2 text-sm font-semibold text-gray-700 shadow-sm hover:bg-gray-50 transition-all"
+                            >
+                                <Printer className="w-4 h-4" /> Print / Save as PDF
+                            </button>
+                            <button
+                                type="button"
+                                onClick={onBack}
+                                className="inline-flex items-center gap-1.5 rounded-2xl bg-indigo-600 px-4 py-2 text-sm font-black text-white shadow-sm hover:bg-indigo-700 transition-all"
+                            >
+                                <ChevronLeft className="w-4 h-4" /> {backLabel}
+                            </button>
+                        </div>
+                    </div>
+
+                    <div className="mt-6 flex items-center gap-5">
+                        <div className={`w-20 h-20 flex-shrink-0 rounded-full flex items-center justify-center ${percentValue >= 50 ? "bg-emerald-100" : "bg-rose-100"}`}>
+                            <Trophy className={`w-10 h-10 ${percentValue >= 50 ? "text-emerald-600" : "text-rose-500"}`} />
+                        </div>
+                        <div>
+                            <p className="text-4xl font-black text-gray-950 tabular-nums">
+                                {result.score}
+                                <span className="text-lg font-bold text-gray-400"> / {totalMarks} marks</span>
+                            </p>
+                            <p className="mt-1 text-sm font-semibold text-gray-600">
+                                {percentLabel} · {correct} of {total} correct
+                            </p>
+                        </div>
+                    </div>
+
+                    <div className={`mt-6 grid grid-cols-2 gap-3 ${stats.length === 5 ? "sm:grid-cols-5" : "sm:grid-cols-4"}`}>
+                        {stats.map(s => (
+                            <div key={s.label} className={`rounded-2xl p-4 text-center ${s.color}`}>
+                                <p className="text-2xl font-black tabular-nums">{s.value}</p>
+                                <p className="mt-1 text-xs font-bold uppercase tracking-widest opacity-80">{s.label}</p>
+                            </div>
+                        ))}
+                    </div>
+                </section>
+
+                {!answersAvailable && (
+                    <section className={`${cardClass} flex items-start gap-3`}>
+                        <AlertCircle className="mt-0.5 w-5 h-5 flex-shrink-0 text-amber-500" />
+                        <p className="text-sm text-gray-600">
+                            This attempt was submitted before answers were saved, so the section-wise and
+                            question-by-question review isn&apos;t available. Your score above is final.
+                        </p>
+                    </section>
+                )}
+
+                {/* Section-wise */}
+                {answersAvailable && sectionRows.length > 0 && (
+                    <section aria-labelledby="report-sections" className={`${cardClass} print:break-inside-avoid`}>
+                        <div className="flex items-center gap-3 mb-5">
+                            <div className="w-11 h-11 bg-indigo-50 rounded-2xl flex items-center justify-center">
+                                <Target className="w-5 h-5 text-indigo-600" />
+                            </div>
+                            <h2 id="report-sections" className="text-xl font-black text-gray-950">Section-wise performance</h2>
+                        </div>
+                        <div className="overflow-x-auto">
+                            <table className="w-full min-w-[560px] text-sm">
+                                <thead>
+                                    <tr className="border-b border-gray-100 text-left text-xs font-black uppercase tracking-wider text-gray-500">
+                                        <th scope="col" className="py-2 pr-3">Section</th>
+                                        <th scope="col" className="py-2 px-2 text-right">Questions</th>
+                                        <th scope="col" className="py-2 px-2 text-right">Correct</th>
+                                        <th scope="col" className="py-2 px-2 text-right">Wrong</th>
+                                        <th scope="col" className="py-2 px-2 text-right">Unanswered</th>
+                                        <th scope="col" className="py-2 px-2 text-right">Score</th>
+                                        <th scope="col" className="py-2 pl-3">%</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    {sectionRows.map(s => {
+                                        const p = pct(s.correct, s.total);
+                                        const isStrong = s.section === strongest;
+                                        const isWeak = s.section === weakest;
+                                        return (
+                                            <tr key={s.section} className={`border-b border-gray-50 ${isStrong ? "bg-emerald-50/60" : isWeak ? "bg-rose-50/60" : ""}`}>
+                                                <th scope="row" className="py-3 pr-3 text-left font-bold text-gray-900">
+                                                    <span>{s.section}</span>
+                                                    {isStrong && (
+                                                        <span className="ml-2 inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2 py-0.5 text-xs font-bold text-emerald-700">
+                                                            <TrendingUp className="w-3 h-3" /> Strongest
+                                                        </span>
+                                                    )}
+                                                    {isWeak && (
+                                                        <span className="ml-2 inline-flex items-center gap-1 rounded-full bg-rose-100 px-2 py-0.5 text-xs font-bold text-rose-700">
+                                                            <TrendingDown className="w-3 h-3" /> Needs practice
+                                                        </span>
+                                                    )}
+                                                </th>
+                                                <td className="py-3 px-2 text-right tabular-nums text-gray-700">{s.total}</td>
+                                                <td className="py-3 px-2 text-right tabular-nums font-semibold text-emerald-700">{s.correct}</td>
+                                                <td className="py-3 px-2 text-right tabular-nums font-semibold text-rose-700">{s.wrong}</td>
+                                                <td className="py-3 px-2 text-right tabular-nums text-gray-500">{s.unanswered}</td>
+                                                <td className="py-3 px-2 text-right tabular-nums font-bold text-gray-900">{s.score}</td>
+                                                <td className="py-3 pl-3">
+                                                    <div className="flex items-center gap-2">
+                                                        <div className="h-2 w-24 overflow-hidden rounded-full bg-gray-100" aria-hidden="true">
+                                                            <div
+                                                                className={`h-2 rounded-full ${p >= 70 ? "bg-emerald-500" : p >= 40 ? "bg-amber-500" : "bg-rose-500"}`}
+                                                                style={{ width: `${Math.min(100, p)}%` }}
+                                                            />
+                                                        </div>
+                                                        <span className="tabular-nums text-xs font-bold text-gray-700">{p}%</span>
+                                                    </div>
+                                                </td>
+                                            </tr>
+                                        );
+                                    })}
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+                )}
+
+                {/* Question review */}
+                {answersAvailable && items.length > 0 && (
+                    <section aria-labelledby="report-review" className={cardClass}>
+                        <div className="flex items-center gap-3 mb-5">
+                            <div className="w-11 h-11 bg-indigo-50 rounded-2xl flex items-center justify-center">
+                                <ListChecks className="w-5 h-5 text-indigo-600" />
+                            </div>
+                            <div>
+                                <h2 id="report-review" className="text-xl font-black text-gray-950">Question review</h2>
+                                <p className="text-sm text-gray-500">
+                                    {keyHidden
+                                        ? "Your answers, marked right or wrong. The answer key is not shown for this exam."
+                                        : "Your answers next to the correct ones, with step-by-step solutions where available."}
+                                </p>
+                            </div>
+                        </div>
+
+                        <div role="group" aria-label="Filter questions" className="mb-5 flex flex-wrap gap-2 print:hidden">
+                            {([
+                                { key: "all", label: "All" },
+                                { key: "correct", label: "Correct" },
+                                { key: "wrong", label: "Wrong" },
+                                { key: "unanswered", label: "Unanswered" },
+                            ] as { key: ReviewFilter; label: string }[]).map(chip => (
+                                <button
+                                    key={chip.key}
+                                    type="button"
+                                    aria-pressed={filter === chip.key}
+                                    onClick={() => setFilter(chip.key)}
+                                    className={`rounded-full border px-3 py-1.5 text-xs font-bold transition-all ${
+                                        filter === chip.key
+                                            ? "border-indigo-600 bg-indigo-600 text-white"
+                                            : "border-gray-200 bg-white text-gray-600 hover:border-indigo-300"
+                                    }`}
+                                >
+                                    {chip.label} ({counts[chip.key]})
+                                </button>
+                            ))}
+                        </div>
+
+                        {shown.length === 0 ? (
+                            <p className="rounded-2xl border border-dashed border-gray-200 py-10 text-center text-sm text-gray-500">
+                                No questions in this filter.
+                            </p>
+                        ) : (
+                            <div className="space-y-5">
+                                {shown.map(({ q, r, number, status }) => {
+                                    // When the answer key is hidden (correctAnswer null) only the student's own
+                                    // answer is marked, right or wrong.
+                                    const correctKey = typeof r.correctAnswer === "string" && r.correctAnswer.trim()
+                                        ? r.correctAnswer.trim().toUpperCase()
+                                        : null;
+                                    const userKey = r.userAnswer?.trim().toUpperCase() ?? null;
+                                    return (
+                                        <article key={q.id} className="rounded-2xl border border-gray-200 bg-gray-50/50 p-5 print:break-inside-avoid">
+                                            <div className="flex flex-wrap items-center gap-2">
+                                                <span className={`inline-flex h-8 min-w-8 items-center justify-center rounded-full px-2 text-sm font-black ${
+                                                    status === "correct" ? "bg-emerald-100 text-emerald-700" : status === "wrong" ? "bg-rose-100 text-rose-700" : "bg-gray-200 text-gray-600"
+                                                }`}>
+                                                    Q{number}
+                                                </span>
+                                                <span className="rounded-lg border border-indigo-100 bg-indigo-50 px-2 py-0.5 text-xs font-bold text-indigo-700">
+                                                    {r.section || q.section}
+                                                </span>
+                                                <span className={`rounded-lg px-2 py-0.5 text-xs font-bold ${
+                                                    status === "correct" ? "bg-emerald-50 text-emerald-700" : status === "wrong" ? "bg-rose-50 text-rose-700" : "bg-gray-100 text-gray-600"
+                                                }`}>
+                                                    {status === "correct" ? "Correct" : status === "wrong" ? "Wrong" : "Not answered"}
+                                                </span>
+                                            </div>
+                                            <p className="mt-3 whitespace-pre-line font-semibold text-gray-900">{q.text}</p>
+
+                                            <div className="mt-4 grid sm:grid-cols-2 gap-3">
+                                                {[
+                                                    { key: "A", val: q.optionA },
+                                                    { key: "B", val: q.optionB },
+                                                    { key: "C", val: q.optionC },
+                                                    { key: "D", val: q.optionD },
+                                                ].map(opt => {
+                                                    const isUserAns = userKey === opt.key;
+                                                    const isCorrectAns = correctKey !== null ? correctKey === opt.key : isUserAns && r.isCorrect;
+                                                    let containerStyle = "border-gray-200 bg-white";
+                                                    let icon = null;
+                                                    if (isCorrectAns) {
+                                                        containerStyle = "border-emerald-500 bg-emerald-50 shadow-sm ring-1 ring-emerald-500";
+                                                        icon = <CheckCircle2 className="w-5 h-5 flex-shrink-0 text-emerald-600" aria-label={isUserAns ? "Your answer, correct" : "Correct answer"} />;
+                                                    } else if (isUserAns) {
+                                                        containerStyle = "border-rose-400 bg-rose-50";
+                                                        icon = <X className="w-5 h-5 flex-shrink-0 text-rose-500" aria-label="Your answer, wrong" />;
+                                                    }
+                                                    return (
+                                                        <div key={opt.key} className={`flex items-center justify-between gap-3 p-4 rounded-xl border ${containerStyle}`}>
+                                                            <div className="flex items-center gap-3">
+                                                                <span className="font-bold text-sm text-gray-500 w-5">{opt.key}.</span>
+                                                                <span className={isCorrectAns ? "font-semibold text-emerald-900" : isUserAns ? "font-medium text-rose-900" : "text-gray-700"}>{opt.val}</span>
+                                                            </div>
+                                                            <div className="flex items-center gap-2">
+                                                                {isUserAns && <span className="text-xs font-bold text-gray-500">Your answer</span>}
+                                                                {icon}
+                                                            </div>
+                                                        </div>
+                                                    );
+                                                })}
+                                            </div>
+
+                                            {r.solution && (
+                                                <div className="mt-4 rounded-2xl border border-amber-200 bg-amber-50 p-4">
+                                                    <p className="flex items-center gap-1.5 text-sm font-black text-amber-800">
+                                                        <Lightbulb className="w-4 h-4" /> Solution
+                                                    </p>
+                                                    <p className="mt-2 whitespace-pre-line text-sm leading-relaxed text-gray-800">{r.solution}</p>
+                                                </div>
+                                            )}
+                                        </article>
+                                    );
+                                })}
+                            </div>
+                        )}
+                    </section>
+                )}
+
+                <div className="flex justify-center pb-6 print:hidden">
+                    <button
+                        type="button"
+                        onClick={onBack}
+                        className="inline-flex items-center gap-1.5 rounded-2xl border-2 border-gray-200 px-6 py-3 font-bold text-gray-600 hover:bg-gray-50 hover:border-gray-300 transition-all"
+                    >
+                        <ChevronLeft className="w-4 h-4" /> {backLabel}
+                    </button>
+                </div>
+            </div>
         </div>
     );
 }

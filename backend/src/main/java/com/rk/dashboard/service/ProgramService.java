@@ -3,17 +3,25 @@ package com.rk.dashboard.service;
 import com.rk.dashboard.model.AssessmentDTO;
 import com.rk.dashboard.model.ExamInfoDTO;
 import com.rk.dashboard.model.ProgramAdminDTO;
+import com.rk.dashboard.model.ProgramCoordinatorDTO;
+import com.rk.dashboard.model.ProgramExamDTO;
 import com.rk.dashboard.model.ProgramRegisterRequest;
 import com.rk.dashboard.model.ProgramRegistrationDTO;
+import com.rk.dashboard.model.ProgramResultRowDTO;
+import com.rk.dashboard.model.ProgramResultsDTO;
 import com.rk.dashboard.model.ProgramStatusDTO;
 import com.rk.dashboard.model.ProgramStudentRow;
 import com.rk.dashboard.model.ProgramSummaryDTO;
 import com.rk.dashboard.model.ProgramUpsertRequest;
+import com.rk.dashboard.model.ExamSettingsDTO;
+import com.rk.dashboard.model.QuestionKey;
 import com.rk.dashboard.model.RosterImportResult;
 import com.rk.dashboard.repository.AssessmentRepository;
 import com.rk.dashboard.repository.ExamRepository;
 import com.rk.dashboard.repository.ExamRepository.ExamBasics;
 import com.rk.dashboard.repository.ProgramRepository;
+import com.rk.dashboard.repository.ProgramRepository.AttemptRow;
+import com.rk.dashboard.repository.ProgramRepository.ExamRow;
 import com.rk.dashboard.repository.ProgramRepository.ProgramRow;
 import com.rk.dashboard.repository.ProgramRepository.RegistrationRow;
 import org.apache.poi.ss.usermodel.Cell;
@@ -29,7 +37,9 @@ import org.springframework.stereotype.Service;
 import org.springframework.web.multipart.MultipartFile;
 
 import java.io.InputStream;
+import java.time.OffsetDateTime;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -37,6 +47,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
 
@@ -53,11 +64,23 @@ public class ProgramService {
     static final Pattern CODE_PATTERN = Pattern.compile("^[A-Z0-9_-]{2,30}$");
     static final String RESERVED_CODE = "ALL";
 
-    static final String GENERIC_MISMATCH = "We couldn't match this roll number and name with the registration list "
-            + "for this program. Check both and try again, or contact your program coordinator.";
+    static final String GENERIC_MISMATCH = "This roll number isn't on the student list for this exam hall. "
+            + "Check your roll number and try again, or contact your program coordinator.";
     static final String ROLL_TAKEN = "This roll number is already registered with another account. "
             + "Sign in with that account, or contact your program coordinator.";
     static final String PROGRAM_NOT_FOUND = "Program not found.";
+    static final String NO_EMAIL_MESSAGE = "There is no college email on record for this roll number. "
+            + "Contact your program coordinator.";
+    static final String VERIFY_EMAIL_MESSAGE = "Verify your college email to enter this exam hall.";
+    static final String HALL_LOCKED_MESSAGE = "Enter the exam hall with your roll number to continue.";
+    static final String ALREADY_SUBMITTED_MESSAGE = "You have already submitted this exam.";
+    static final String INVALID_EMAIL_MESSAGE = "Enter a valid email address.";
+    static final String EXAM_NOT_IN_PROGRAM = "Exam not found in this program.";
+    static final String NO_REGISTRATION_FOR_ROLL = "No registration found for this roll number.";
+
+    static final Pattern EMAIL_PATTERN = Pattern.compile("^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$");
+    /** At most this many emails are looked up per coordinator request. */
+    private static final int MAX_LOOKUP_EMAILS = 20;
 
     // Column limits from schema.sql
     private static final int MAX_ROLL = 30;
@@ -94,12 +117,20 @@ public class ProgramService {
         ProgramRow program = requireActiveProgram(rawCode);
         if (isBlank(userId)) return ProgramStatusDTO.notRegistered(program.code());
         return programRepository.findRegistrationByUser(program.code(), userId)
-                .map(r -> toStatus(program.code(), r))
+                .map(r -> toStatus(program.code(), r, programRepository.isHallOpen(program.code(), userId)))
                 .orElse(ProgramStatusDTO.notRegistered(program.code()));
     }
 
-    /** Registers the user in a program with their college roll number and name (see contract for the order of checks). */
+    /** v1 name of {@link #enter}: same body and behaviour. */
     public ProgramStatusDTO register(String rawCode, ProgramRegisterRequest req) {
+        return enter(rawCode, req);
+    }
+
+    /**
+     * Enters the exam hall with roll number + name, registering on first entry (see contract for the order
+     * of checks). The roster's college email must be one of the account's VERIFIED emails, every time.
+     */
+    public ProgramStatusDTO enter(String rawCode, ProgramRegisterRequest req) {
         String userId = req == null ? null : req.userId();
         if (isBlank(userId)) throw new ProgramException(401, "Sign in to register.");
         String roll = normalizeRoll(req.rollNumber());
@@ -110,9 +141,13 @@ public class ProgramService {
         ProgramRow program = requireActiveProgram(rawCode);
         String code = program.code();
 
+        // 3. this account is registered with a different roll number
         Optional<RegistrationRow> mine = programRepository.findRegistrationByUser(code, userId);
-        if (mine.isPresent()) return sameRollOrConflict(code, mine.get(), roll);
+        if (mine.isPresent() && !mine.get().rollNumber().equals(roll)) throw alreadyRegisteredWith(mine.get());
 
+        // 4. roll number on the roster.
+        // 5. (removed) The typed name is NOT checked against the roster: students mistype their names, and the
+        //    verified college email below is what proves identity. The name is kept on the registration as typed.
         ProgramStudentRow student = programRepository.findStudent(code, roll).orElse(null);
         if (student == null) {
             if (program.rollPattern() != null && !matchesRollPattern(program.rollPattern(), roll)) {
@@ -120,17 +155,62 @@ public class ProgramService {
             }
             throw new ProgramException(403, GENERIC_MISMATCH);
         }
-        if (!namesMatch(name, student.name())) throw new ProgramException(403, GENERIC_MISMATCH);
-
-        if (programRepository.findRegistrationByRoll(code, roll).isPresent()) {
-            throw new ProgramException(409, ROLL_TAKEN);
+        if (!namesMatch(name, student.name())
+                && !namesMatchAny(name, student.name(), programRepository.findAliases(code, roll))) {
+            logger.info("Program {}: roll {} entered with a name that differs from the roster (allowed)", code, roll);
         }
 
-        int inserted = programRepository.insertRegistration(code, roll, userId, truncate(name, MAX_NAME));
-        RegistrationRow after = programRepository.findRegistrationByUser(code, userId)
-                .orElseThrow(() -> new ProgramException(409, ROLL_TAKEN));
-        if (inserted > 0) logger.info("Program {}: user {} registered with roll {}", code, userId, roll);
-        return sameRollOrConflict(code, after, roll);
+        // 7-8. the roster's college email must be verified on this account
+        if (isBlank(student.email())) {
+            throw new ProgramException(403, NO_EMAIL_MESSAGE, ProgramException.NO_EMAIL_ON_RECORD);
+        }
+        String verifiedEmail = matchVerifiedEmail(student.email(), req.verifiedEmails());
+        if (verifiedEmail == null) {
+            throw new ProgramException(403, VERIFY_EMAIL_MESSAGE, ProgramException.EMAIL_VERIFICATION_REQUIRED,
+                    maskEmail(student.email()));
+        }
+
+        // 6. roll registered to ANOTHER account: this account holds the roll's verified college email (a verified
+        //    address belongs to one Clerk account only), so it is the real owner -> move the registration here.
+        RegistrationRow reg = mine.orElse(null);
+        Optional<RegistrationRow> byRoll = programRepository.findRegistrationByRoll(code, roll);
+        if (reg == null && byRoll.isPresent() && !byRoll.get().userId().equals(userId)) {
+            String previousUser = byRoll.get().userId();
+            boolean moved;
+            try {
+                moved = programRepository.transferRegistration(code, roll, previousUser, userId, truncate(name, MAX_NAME));
+            } catch (ProgramRepository.TransferConflict e) {
+                moved = false;
+            }
+            if (!moved) throw new ProgramException(409, ROLL_TAKEN);
+            logger.warn("Program {}: roll {} moved from user {} to user {} (roster email verified on the new account)",
+                    code, roll, previousUser, userId);
+            reg = programRepository.findRegistrationByUser(code, userId)
+                    .orElseThrow(() -> new ProgramException(409, ROLL_TAKEN));
+            if (!reg.rollNumber().equals(roll)) throw alreadyRegisteredWith(reg);
+        }
+
+        // 9. register if needed (races: ON CONFLICT DO NOTHING, then re-read), then open the hall
+        if (reg == null) {
+            int inserted = programRepository.insertRegistration(code, roll, userId, truncate(name, MAX_NAME));
+            reg = programRepository.findRegistrationByUser(code, userId)
+                    .orElseThrow(() -> new ProgramException(409, ROLL_TAKEN));
+            if (!reg.rollNumber().equals(roll)) throw alreadyRegisteredWith(reg);
+            if (inserted > 0) logger.info("Program {}: user {} registered with roll {}", code, userId, roll);
+        }
+        programRepository.openHall(code, userId, roll, verifiedEmail);
+        logger.info("Program {}: user {} entered the exam hall as {}", code, userId, roll);
+        return toStatus(code, reg, true);
+    }
+
+    /** Leaves the exam hall (idempotent). Returns the status with hallOpen = false. */
+    public ProgramStatusDTO leave(String rawCode, String userId) {
+        if (isBlank(userId)) throw new ProgramException(401, "Sign in to continue.");
+        ProgramRow program = requireProgram(rawCode);
+        programRepository.closeHall(program.code(), userId);
+        return programRepository.findRegistrationByUser(program.code(), userId)
+                .map(r -> toStatus(program.code(), r, false))
+                .orElse(ProgramStatusDTO.notRegistered(program.code()));
     }
 
     /** Exams of one program for a registered student, with per-user status. */
@@ -139,30 +219,59 @@ public class ProgramService {
         if (!programRepository.isRegistered(program.code(), userId)) {
             throw new ProgramException(403, "Register for " + program.name() + " to see its exams.");
         }
+        if (!programRepository.isHallOpen(program.code(), userId)) throw hallLocked();
         return assessmentRepository.getAssessmentsForUserInCollege(userId, program.code());
     }
 
     // ══ Exam access ═══════════════════════════════════════════════════════
 
     /**
-     * Access check for reading an exam (questions / info). Program exams require a registration in
-     * that program; other exams keep the college check. Returns empty if the assessment doesn't exist.
+     * Access check for the exam info. Program exams require a registration in that program and an open
+     * exam hall; other exams keep the college check. Returns empty if the assessment doesn't exist.
      *
-     * @throws ProgramException  403 when the user isn't registered in the exam's program
+     * @throws ProgramException  403 when not registered / hall closed (HALL_LOCKED)
      * @throws SecurityException when the college check fails (non-program exams)
      */
     public Optional<ExamInfoDTO> checkExamAccess(int assessmentId, String userId, String college) {
+        return checkExamAccess(assessmentId, userId, college, false);
+    }
+
+    /** Access check for the questions: as {@link #checkExamAccess(int, String, String)}, plus one attempt per program exam (409 ALREADY_SUBMITTED). */
+    public Optional<ExamInfoDTO> checkQuestionsAccess(int assessmentId, String userId, String college) {
+        return checkExamAccess(assessmentId, userId, college, true);
+    }
+
+    private Optional<ExamInfoDTO> checkExamAccess(int assessmentId, String userId, String college, boolean questions) {
         Optional<ExamBasics> exam = examRepository.findExamBasics(assessmentId);
         if (exam.isEmpty()) return Optional.empty();
         ExamBasics e = exam.get();
         String programCode = assertProgramGate(e.college(), userId);
-        if (programCode == null) ExamRepository.checkCollegeAccess(e.college(), college);
-        return Optional.of(new ExamInfoDTO(e.id(), e.title(), e.duration(), programCode));
+        if (programCode == null) {
+            ExamRepository.checkCollegeAccess(e.college(), college);
+        } else {
+            if (!programRepository.isHallOpen(programCode, userId)) throw hallLocked();
+            if (questions && examRepository.hasAttempt(userId, assessmentId)) throw alreadySubmitted();
+        }
+        ExamSettingsDTO settings = ExamResults.effectiveSettings(
+                examRepository.findSettings(assessmentId).orElse(null), programCode != null);
+        return Optional.of(new ExamInfoDTO(e.id(), e.title(), e.duration(), programCode, settings));
     }
 
-    /** Access check for submitting: only the program gate (non-program submissions are unchanged). */
-    public void assertCanSubmit(int assessmentId, String userId) {
-        examRepository.findExamBasics(assessmentId).ifPresent(e -> assertProgramGate(e.college(), userId));
+    /** True if an exam with this target college belongs to a program (active or not). */
+    public boolean isProgramExamCollege(String examCollege) {
+        return !isBlank(examCollege) && programRepository.findProgram(examCollege).isPresent();
+    }
+
+    /**
+     * Access check for submitting: program exams require a registration (NOT an open hall) and allow one
+     * attempt; non-program submissions are unchanged. Returns the program code, or null for non-program exams.
+     */
+    public String assertCanSubmit(int assessmentId, String userId) {
+        Optional<ExamBasics> exam = examRepository.findExamBasics(assessmentId);
+        if (exam.isEmpty()) return null;
+        String programCode = assertProgramGate(exam.get().college(), userId);
+        if (programCode != null && examRepository.hasAttempt(userId, assessmentId)) throw alreadySubmitted();
+        return programCode;
     }
 
     /** If the exam belongs to a program (active or not), requires a registration. Returns the program code or null. */
@@ -174,6 +283,14 @@ public class ProgramService {
             throw new ProgramException(403, "You need to register for " + program.get().name() + " before taking this exam.");
         }
         return program.get().code();
+    }
+
+    static ProgramException hallLocked() {
+        return new ProgramException(403, HALL_LOCKED_MESSAGE, ProgramException.HALL_LOCKED);
+    }
+
+    public static ProgramException alreadySubmitted() {
+        return new ProgramException(409, ALREADY_SUBMITTED_MESSAGE, ProgramException.ALREADY_SUBMITTED);
     }
 
     // ══ Admin ═════════════════════════════════════════════════════════════
@@ -218,7 +335,8 @@ public class ProgramService {
             throw new ProgramException(400, "Could not read the spreadsheet. Upload an Excel file (.xlsx or .xls).");
         }
 
-        int saved = programRepository.upsertStudents(program.code(), parsed.students());
+        Map<String, String> aliases = renamedStudents(programRepository.findStudentNames(program.code()), parsed.students());
+        int saved = programRepository.upsertStudents(program.code(), parsed.students(), aliases);
         List<String> unusual = new ArrayList<>();
         if (program.rollPattern() != null) {
             for (ProgramStudentRow s : parsed.students()) {
@@ -237,6 +355,103 @@ public class ProgramService {
         return programRepository.listRegistrations(program.code());
     }
 
+    /**
+     * Admin: frees a roll number taken by the wrong account (deletes its registration and hall session; attempts
+     * are kept). 404 if the roll has no registration. Returns the normalised roll number.
+     */
+    public String removeRegistration(String rawCode, String rawRoll) {
+        ProgramRow program = requireProgram(rawCode);
+        String roll = normalizeRoll(rawRoll);
+        if (roll.isEmpty()) throw new ProgramException(400, "Enter a roll number.");
+        RegistrationRow removed = programRepository.deleteRegistrationByRoll(program.code(), roll)
+                .orElseThrow(() -> new ProgramException(404, NO_REGISTRATION_FOR_ROLL));
+        logger.warn("Program {}: admin removed the registration of roll {} (user {})", program.code(), roll, removed.userId());
+        return roll;
+    }
+
+    // ══ Coordinators ══════════════════════════════════════════════════════
+
+    public List<ProgramCoordinatorDTO> listCoordinators(String rawCode) {
+        return programRepository.listCoordinators(requireProgram(rawCode).code());
+    }
+
+    public List<ProgramCoordinatorDTO> addCoordinator(String rawCode, String rawEmail) {
+        ProgramRow program = requireProgram(rawCode);
+        String email = normalizeCoordinatorEmail(rawEmail);
+        programRepository.addCoordinator(program.code(), email);
+        logger.info("Program {}: coordinator {} added", program.code(), email);
+        return programRepository.listCoordinators(program.code());
+    }
+
+    public List<ProgramCoordinatorDTO> removeCoordinator(String rawCode, String rawEmail) {
+        ProgramRow program = requireProgram(rawCode);
+        String email = rawEmail == null ? "" : rawEmail.trim().toLowerCase(Locale.ROOT);
+        if (email.isEmpty()) throw new ProgramException(400, INVALID_EMAIL_MESSAGE);
+        programRepository.removeCoordinator(program.code(), email);
+        logger.info("Program {}: coordinator {} removed", program.code(), email);
+        return programRepository.listCoordinators(program.code());
+    }
+
+    /** Programs where any of the given emails is a coordinator. */
+    public List<ProgramAdminDTO> programsForCoordinator(List<String> rawEmails) {
+        Set<String> emails = new TreeSet<>();
+        if (rawEmails != null) {
+            for (String e : rawEmails) {
+                String n = e == null ? "" : e.trim().toLowerCase(Locale.ROOT);
+                if (!n.isEmpty() && n.length() <= MAX_EMAIL) emails.add(n);
+                if (emails.size() >= MAX_LOOKUP_EMAILS) break;
+            }
+        }
+        return programRepository.listProgramsForCoordinatorEmails(emails);
+    }
+
+    // ══ Reports ═══════════════════════════════════════════════════════════
+
+    public List<ProgramExamDTO> listProgramExams(String rawCode) {
+        return programRepository.listProgramExams(requireProgram(rawCode).code());
+    }
+
+    public ProgramResultsDTO getResults(String rawCode, int assessmentId) {
+        return results(requireProgram(rawCode), assessmentId);
+    }
+
+    /** A generated report file. */
+    public record ReportFile(String filename, byte[] content) {}
+
+    public ReportFile resultsReport(String rawCode, int assessmentId) {
+        ProgramRow program = requireProgram(rawCode);
+        ProgramResultsDTO results = results(program, assessmentId);
+        byte[] bytes = ProgramReports.resultsWorkbook(program.name(), results, OffsetDateTime.now());
+        return new ReportFile(program.code() + "-exam-" + assessmentId + "-results.xlsx", bytes);
+    }
+
+    public ReportFile studentsReport(String rawCode) {
+        ProgramRow program = requireProgram(rawCode);
+        byte[] bytes = ProgramReports.studentsWorkbook(programRepository.listRosterWithStatus(program.code()));
+        return new ReportFile(program.code() + "-students.xlsx", bytes);
+    }
+
+    private ProgramResultsDTO results(ProgramRow program, int assessmentId) {
+        String code = program.code();
+        ExamRow exam = programRepository.findProgramExam(code, assessmentId)
+                .orElseThrow(() -> new ProgramException(404, EXAM_NOT_IN_PROGRAM));
+        List<QuestionKey> questions = examRepository.findQuestionKeys(exam.id());
+        int totalQuestions = questions.size();
+        Set<String> registered = programRepository.registeredRolls(code);
+        List<AttemptRow> attempts = programRepository.listAttemptsOfRegistered(code, exam.id());
+        Map<String, AttemptRow> first = ProgramReports.firstAttempts(attempts, registered);
+        Map<Integer, Map<Integer, String>> answers = programRepository.findAnswersForAttempts(
+                first.values().stream().map(AttemptRow::id).toList());
+        List<ProgramResultRowDTO> rows = ProgramReports.buildRows(programRepository.listRoster(code), registered,
+                attempts, totalQuestions, questions, answers);
+        List<Map<Integer, String>> answerSets = first.values().stream()
+                .map(a -> answers.get(a.id())).filter(m -> m != null && !m.isEmpty()).toList();
+        return new ProgramResultsDTO(
+                new ProgramResultsDTO.Assessment(exam.id(), exam.title(), exam.date(), exam.duration(), totalQuestions),
+                ProgramReports.summarize(rows), rows, ExamResults.sectionNames(questions),
+                ProgramReports.questionStats(questions, answerSets));
+    }
+
     // ══ Internals ═════════════════════════════════════════════════════════
 
     private ProgramRow requireProgram(String rawCode) {
@@ -251,14 +466,13 @@ public class ProgramService {
         return program;
     }
 
-    private static ProgramStatusDTO sameRollOrConflict(String code, RegistrationRow reg, String roll) {
-        if (reg.rollNumber().equals(roll)) return toStatus(code, reg);
-        throw new ProgramException(409, "This account is already registered for this program with roll number "
+    private static ProgramException alreadyRegisteredWith(RegistrationRow reg) {
+        return new ProgramException(409, "This account is already registered for this program with roll number "
                 + reg.rollNumber() + ".");
     }
 
-    private static ProgramStatusDTO toStatus(String code, RegistrationRow reg) {
-        return new ProgramStatusDTO(code, true, reg.rollNumber(), reg.enteredName(), reg.registeredAt());
+    private static ProgramStatusDTO toStatus(String code, RegistrationRow reg, boolean hallOpen) {
+        return new ProgramStatusDTO(code, true, reg.rollNumber(), reg.enteredName(), reg.registeredAt(), hallOpen);
     }
 
     static String invalidRollMessage(String rollExample) {
@@ -348,6 +562,63 @@ public class ProgramService {
         if (String.join("", a).equals(String.join("", b))) return true;
         if (new HashSet<>(a).equals(new HashSet<>(b))) return true;
         return covers(a, b) || covers(b, a);
+    }
+
+    /** True if the entered name matches the roster name or any alias (earlier spelling) of it. */
+    static boolean namesMatchAny(String entered, String rosterName, Collection<String> aliases) {
+        if (namesMatch(entered, rosterName)) return true;
+        if (aliases == null) return false;
+        for (String alias : aliases) {
+            if (namesMatch(entered, alias)) return true;
+        }
+        return false;
+    }
+
+    /**
+     * Roll number → OLD stored name, for roster rows whose name changes to a different spelling
+     * (ignoring case and spacing) in this import.
+     */
+    static Map<String, String> renamedStudents(Map<String, String> storedNames, Collection<ProgramStudentRow> imported) {
+        Map<String, String> aliases = new LinkedHashMap<>();
+        for (ProgramStudentRow s : imported) {
+            String old = storedNames.get(s.rollNumber());
+            if (old != null && !cleanName(old).equalsIgnoreCase(cleanName(s.name()))) aliases.put(s.rollNumber(), old);
+        }
+        return aliases;
+    }
+
+    /**
+     * Masks the local part of an email: first 2 chars + one '*' per middle char + last char; local parts of
+     * 3 chars or fewer keep only the first char. The domain is unchanged. e.g. 259xa01234@gprec.ac.in → 25*******4@gprec.ac.in.
+     */
+    static String maskEmail(String email) {
+        if (email == null) return null;
+        String e = email.trim();
+        int at = e.lastIndexOf('@');
+        String local = at < 0 ? e : e.substring(0, at);
+        String domain = at < 0 ? "" : e.substring(at);
+        if (local.isEmpty()) return e;
+        if (local.length() <= 3) return local.charAt(0) + "*".repeat(local.length() - 1) + domain;
+        return local.substring(0, 2) + "*".repeat(local.length() - 3) + local.charAt(local.length() - 1) + domain;
+    }
+
+    /** The roster email (lower-cased, trimmed) if it is among the verified emails (case-insensitive, trimmed), else null. */
+    static String matchVerifiedEmail(String rosterEmail, Collection<String> verifiedEmails) {
+        if (isBlank(rosterEmail) || verifiedEmails == null) return null;
+        String wanted = rosterEmail.trim().toLowerCase(Locale.ROOT);
+        for (String v : verifiedEmails) {
+            if (v != null && v.trim().toLowerCase(Locale.ROOT).equals(wanted)) return wanted;
+        }
+        return null;
+    }
+
+    /** Trims and lower-cases a coordinator email; 400 unless it looks like an email of at most 255 chars. */
+    static String normalizeCoordinatorEmail(String raw) {
+        String email = raw == null ? "" : raw.trim().toLowerCase(Locale.ROOT);
+        if (email.isEmpty() || email.length() > MAX_EMAIL || !EMAIL_PATTERN.matcher(email).matches()) {
+            throw new ProgramException(400, INVALID_EMAIL_MESSAGE);
+        }
+        return email;
     }
 
     /**
@@ -453,6 +724,27 @@ public class ProgramService {
 
     private static String cellText(Cell cell, DataFormatter formatter, FormulaEvaluator evaluator) {
         if (cell == null) return "";
+        // Formula cells: use the value Excel saved with the file. Re-evaluating fails for formulas that point at
+        // other workbooks (e.g. VLOOKUP(...,[1]Sheet!...)) and would otherwise import the formula text itself.
+        if (cell.getCellType() == org.apache.poi.ss.usermodel.CellType.FORMULA) {
+            try {
+                switch (cell.getCachedFormulaResultType()) {
+                    case STRING:
+                        return cell.getStringCellValue().trim();
+                    case NUMERIC: {
+                        var style = cell.getCellStyle();
+                        return formatter.formatRawCellContents(cell.getNumericCellValue(),
+                                style.getDataFormat(), style.getDataFormatString()).trim();
+                    }
+                    case BOOLEAN:
+                        return String.valueOf(cell.getBooleanCellValue());
+                    default:
+                        return "";
+                }
+            } catch (RuntimeException e) {
+                return "";
+            }
+        }
         try {
             return formatter.formatCellValue(cell, evaluator).trim();
         } catch (RuntimeException e) {

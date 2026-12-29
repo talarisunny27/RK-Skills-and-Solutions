@@ -2,7 +2,7 @@
 
 import { useUser, useClerk } from "@clerk/nextjs";
 import { useRouter, usePathname } from "next/navigation";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
     LayoutDashboard,
     ClipboardList,
@@ -13,6 +13,7 @@ import {
     Menu,
     Trophy,
     FolderLock,
+    FileSpreadsheet,
 } from "lucide-react";
 import Link from "next/link";
 
@@ -24,12 +25,50 @@ const navItems = [
     { label: "Leaderboard", icon: Trophy, href: "/leaderboard" },
 ];
 
+const hallReportsItem = { label: "Hall Reports", icon: FileSpreadsheet, href: "/coordinator", matchSubPaths: true };
+
+// One lookup per signed-in user per tab: does this user see any exam hall reports?
+let hallReportsCache: { userId: string; promise: Promise<boolean> } | null = null;
+
+function loadHasHallReports(userId: string): Promise<boolean> {
+    if (hallReportsCache?.userId === userId) return hallReportsCache.promise;
+    const promise = fetch("/api/coordinator/programs", { cache: "no-store" })
+        .then(async res => {
+            if (!res.ok) throw new Error(`status ${res.status}`);
+            const data = await res.json();
+            return Array.isArray(data) && data.length > 0;
+        })
+        .catch(() => {
+            hallReportsCache = null; // retry on the next page instead of hiding it for good
+            return false;
+        });
+    hallReportsCache = { userId, promise };
+    return promise;
+}
+
 export default function PortalShell({ children }: { children: React.ReactNode }) {
     const { user } = useUser();
     const { signOut } = useClerk();
     const router = useRouter();
     const pathname = usePathname();
     const [sidebarOpen, setSidebarOpen] = useState(false);
+    const [hasHallReports, setHasHallReports] = useState(false);
+
+    useEffect(() => {
+        if (!user?.id) {
+            setHasHallReports(false);
+            return;
+        }
+        let cancelled = false;
+        loadHasHallReports(user.id).then(show => {
+            if (!cancelled) setHasHallReports(show);
+        });
+        return () => {
+            cancelled = true;
+        };
+    }, [user?.id]);
+
+    const visibleNavItems = hasHallReports ? [...navItems, hallReportsItem] : navItems;
 
     const handleLogout = async () => {
         await signOut();
@@ -62,7 +101,7 @@ export default function PortalShell({ children }: { children: React.ReactNode })
 
             {/* Nav Links */}
             <nav className="flex flex-col gap-1 px-3 py-4 flex-1">
-                {navItems.map(({ label, icon: Icon, href, matchSubPaths }) => (
+                {visibleNavItems.map(({ label, icon: Icon, href, matchSubPaths }) => (
                     <Link
                         key={label}
                         href={href}

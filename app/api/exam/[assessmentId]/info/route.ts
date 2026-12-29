@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { auth } from "@clerk/nextjs/server";
-import { backendUrl, readResponsePreview } from "@/app/lib/server-api";
+import { backendUrl, internalHeaders, readResponsePreview } from "@/app/lib/server-api";
 
 const ID_PATTERN = /^\d+$/;
 const GENERIC_ERROR = "Couldn't load exam details right now. Please try again.";
@@ -25,19 +25,23 @@ export async function GET(
                 `/api/v1/exam/${encodeURIComponent(assessmentId)}/info` +
                 `?userId=${encodeURIComponent(userId)}&college=${encodeURIComponent(college)}`
             ),
-            { cache: "no-store" }
+            { cache: "no-store", headers: internalHeaders() }
         );
 
+        // Passed through whole: { id, title, duration, programCode, settings } (settings since v3).
         if (response.ok) return NextResponse.json(await response.json());
 
         if (response.status < 500) {
             const text = await response.text().catch(() => "");
-            let message = response.status === 404 ? "Exam not found." : "Request failed.";
+            const out: { error: string; code?: string } = {
+                error: response.status === 404 ? "Exam not found." : "Request failed.",
+            };
             try {
                 const parsed = JSON.parse(text);
-                if (typeof parsed?.error === "string" && parsed.error) message = parsed.error;
+                if (typeof parsed?.error === "string" && parsed.error) out.error = parsed.error;
+                if (typeof parsed?.code === "string" && /^[A-Z_]{1,40}$/.test(parsed.code)) out.code = parsed.code;
             } catch { /* non-JSON body */ }
-            return NextResponse.json({ error: message }, { status: response.status });
+            return NextResponse.json(out, { status: response.status });
         }
 
         console.error(`[api/exam/info] backend returned ${response.status}:`, await readResponsePreview(response));

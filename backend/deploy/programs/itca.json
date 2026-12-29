@@ -1,7 +1,7 @@
 {
   "code": "ITCA",
-  "name": "ITCA Exam Hall",
-  "description": "Live exams for students registered in the ITCA programme. Register once with your college roll number to unlock them.",
+  "name": "ITCA · GPREC Kurnool Exam Hall",
+  "description": "Live exams for GPREC Kurnool students (ITCA and QA batches). Enter with your college roll number and name, and verify your college email once.",
   "rollPattern": "\\d{3}[A-Z]{2}\\d{5}",
   "rollExample": "259XA01234",
   "active": true

@@ -1,6 +1,6 @@
 import { NextResponse, NextRequest } from "next/server";
 import { auth } from "@clerk/nextjs/server";
-import { backendUrl, getBackendErrorMessage } from "@/app/lib/server-api";
+import { backendUrl, getBackendErrorMessage, internalHeaders } from "@/app/lib/server-api";
 
 // Admin uploads a question paper (Excel or PDF) for a specific assessment.
 // Streams the file directly to the Java backend.
@@ -26,6 +26,9 @@ export async function POST(
         const formData = await req.formData();
         const backendResponse = await fetch(backendUrl(`/api/v1/exam/${assessmentId}/upload`), {
             method: "POST",
+            // The backend requires the server-to-server key for uploads (question papers + answer keys).
+            // Only the key header is set: fetch adds the multipart Content-Type with its boundary.
+            headers: internalHeaders(),
             body: formData, // forward the multipart file as-is
         });
 

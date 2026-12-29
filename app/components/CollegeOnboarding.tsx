@@ -4,6 +4,16 @@ import { useUser } from "@clerk/nextjs";
 import { useState, useEffect } from "react";
 import { Building2, ChevronRight, Loader2, CheckCircle2, GraduationCap } from "lucide-react";
 
+// "Skip for now" hides the prompt for this long, then asks once more (there is no other place to set the college).
+const SKIP_DAYS = 7;
+const SKIP_KEY = "collegePromptSkippedAt";
+
+function skippedRecently(at: unknown): boolean {
+    if (typeof at !== "string") return false;
+    const t = Date.parse(at);
+    return Number.isFinite(t) && Date.now() - t < SKIP_DAYS * 24 * 60 * 60 * 1000;
+}
+
 const KNOWN_COLLEGES = [
     "KMIT",
     "CBIT",
@@ -25,13 +35,16 @@ export default function CollegeOnboarding() {
     const [saving, setSaving] = useState(false);
     const [saved, setSaved] = useState(false);
     const [error, setError] = useState("");
+    const [skipping, setSkipping] = useState(false);
     const [dynamicColleges, setDynamicColleges] = useState<string[]>(KNOWN_COLLEGES);
 
     useEffect(() => {
         // Show modal only if user is signed in but has no college set yet
         if (isLoaded && isSignedIn && user) {
             const college = user.publicMetadata?.college as string | undefined;
-            if (!college) {
+            const skippedAt = (user.unsafeMetadata as Record<string, unknown> | undefined)?.[SKIP_KEY]
+                ?? (typeof window !== "undefined" ? window.localStorage.getItem(`${SKIP_KEY}:${user.id}`) : null);
+            if (!college && !skippedRecently(skippedAt)) {
                 setOpen(true);
                 // Fetch latest dynamic list of colleges
                 fetch("/api/colleges")
@@ -73,6 +86,21 @@ export default function CollegeOnboarding() {
         } finally {
             setSaving(false);
         }
+    };
+
+    const handleSkip = async () => {
+        if (saving || skipping) return;
+        setSkipping(true);
+        const now = new Date().toISOString();
+        // Remember on this device right away, and on the account so other devices don't ask either.
+        try { window.localStorage.setItem(`${SKIP_KEY}:${user?.id}`, now); } catch { /* storage blocked */ }
+        try {
+            await user?.update({ unsafeMetadata: { ...(user.unsafeMetadata || {}), [SKIP_KEY]: now } });
+        } catch (err) {
+            console.error("[CollegeOnboarding] could not save skip on the account:", err);
+        }
+        setSkipping(false);
+        setOpen(false);
     };
 
     return (
@@ -177,6 +205,20 @@ export default function CollegeOnboarding() {
                             <>Continue <ChevronRight className="w-4 h-4" /></>
                         )}
                     </button>
+
+                    {!saved && (
+                        <div className="text-center -mt-2">
+                            <button
+                                type="button"
+                                onClick={handleSkip}
+                                disabled={saving || skipping}
+                                className="text-sm font-bold text-gray-500 hover:text-indigo-600 px-4 py-2 rounded-xl hover:bg-gray-50 transition-all disabled:opacity-50"
+                            >
+                                {skipping ? "Skipping…" : "Skip for now"}
+                            </button>
+                            <p className="text-xs text-gray-400">We&apos;ll ask again in a few days.</p>
+                        </div>
+                    )}
                 </div>
             </div>
         </div>

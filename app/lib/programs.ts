@@ -8,15 +8,114 @@ export interface ProgramSummary {
     description: string | null;
     rollExample: string | null;
     registered: boolean;
+    /** True while the student is "inside" the exam hall (entered and not yet left). */
+    hallOpen: boolean;
 }
 
-/** The signed-in student's registration in one program. */
+/** The signed-in student's registration and hall session in one program. */
 export interface ProgramStatus {
     programCode: string;
     registered: boolean;
     rollNumber: string | null;
     name: string | null;
     registeredAt: string | null;
+    hallOpen: boolean;
+}
+
+/** Machine-readable reasons the backend returns with some 4xx errors, next to `error`. */
+export type ProgramErrorCode =
+    | "EMAIL_VERIFICATION_REQUIRED" // enter: roll+name OK, but the roster's college email isn't verified on this account
+    | "NO_EMAIL_ON_RECORD"          // enter: roster row has no email, student must contact the coordinator
+    | "HALL_LOCKED"                 // exam list / info / questions: registered but not inside the hall
+    | "ALREADY_SUBMITTED";          // program exam: one attempt only
+
+export interface ProgramErrorBody {
+    error: string;
+    code?: ProgramErrorCode;
+    /** Only with EMAIL_VERIFICATION_REQUIRED, e.g. "25*******9@gprec.ac.in". */
+    maskedEmail?: string;
+}
+
+/** A person allowed to view one program's reports. */
+export interface ProgramCoordinator {
+    email: string;
+    addedAt: string | null;
+}
+
+/** One exam (assessment) of a program, for the reports screen. */
+export interface ProgramExam {
+    id: number;
+    title: string;
+    date: string | null;
+    duration: number;
+    questionCount: number;
+    attempts: number;
+}
+
+/** One roster student's result in one program exam (first attempt counts). */
+export interface ProgramResultRow {
+    rollNumber: string;
+    name: string;
+    branch: string | null;
+    batch: string | null;
+    email: string | null;
+    registered: boolean;
+    attempted: boolean;
+    score: number | null;
+    rightAnswers: number | null;
+    wrongAnswers: number | null;
+    unanswered: number | null;
+    totalQuestions: number;
+    /** 0–100, one decimal; null when not attempted. */
+    percentage: number | null;
+    submittedAt: string | null;
+    attempts: number;
+    /** v3: correct answers per section (empty when not attempted or no stored answers). Absent on older backends. */
+    sections?: ProgramRowSection[];
+}
+
+/** v3: one student's marks in one section of the exam. */
+export interface ProgramRowSection {
+    section: string;
+    correct: number;
+    total: number;
+}
+
+/** v3: how the students who attempted the exam answered one question (first attempts with stored answers). */
+export interface ProgramQuestionStat {
+    questionId: number;
+    /** 1-based question number in exam order. */
+    number: number;
+    section: string;
+    /** First 120 characters of the question. */
+    text: string;
+    correctAnswer: string | null;
+    /** Students who chose an option for this question. */
+    attempted: number;
+    correct: number;
+    /** Correct answers as % of students who attempted the exam, one decimal. */
+    correctPercent: number;
+    optionCounts: { A: number; B: number; C: number; D: number; skipped: number };
+}
+
+export interface ProgramResults {
+    assessment: { id: number; title: string; date: string | null; duration: number; questionCount: number };
+    summary: {
+        rosterSize: number;
+        registered: number;
+        attempted: number;
+        averagePercentage: number | null;
+        highestScore: number | null;
+        /** v3 (optional on older backends). */
+        lowestScore?: number | null;
+        /** v3: attempted students with percentage >= 40. */
+        passCount?: number;
+    };
+    rows: ProgramResultRow[];
+    /** v3: the exam's sections in question order. */
+    sectionNames?: string[];
+    /** v3: per-question analysis. */
+    questionStats?: ProgramQuestionStat[];
 }
 
 /** Program as an admin manages it. */

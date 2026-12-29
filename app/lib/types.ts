@@ -87,11 +87,46 @@ export interface ExamQuestion {
     difficulty: string;
 }
 
+/** Per-exam rules (from GET /api/exam/{id}/info `settings`). */
+export interface ExamSettings {
+    /** Camera + microphone, face and phone detection. */
+    cameraProctoring: boolean;
+    /** Fullscreen, tab-switch and copy flags. */
+    fullscreenLockdown: boolean;
+    /** Navigation cooldown between questions; 0 = off. */
+    minSecondsPerQuestion: number;
+    /** Correct answer + solution shown after submit. */
+    showSolutions: boolean;
+}
+
+/** GET /api/exam/{id}/info. `settings` is missing on older backends. */
+export interface ExamInfo {
+    id: number;
+    title: string;
+    duration: number;
+    /** Set for program (exam hall) exams, which allow one attempt. */
+    programCode: string | null;
+    settings?: ExamSettings;
+}
+
 export interface QuestionResult {
     questionId: number;
     userAnswer: string | null;
-    correctAnswer: string;
+    /** null when the exam doesn't show solutions. */
+    correctAnswer: string | null;
     isCorrect: boolean;
+    section?: string;
+    /** Step-by-step solution; null when none was uploaded or solutions are hidden. */
+    solution?: string | null;
+}
+
+export interface SectionResult {
+    section: string;
+    total: number;
+    correct: number;
+    wrong: number;
+    unanswered: number;
+    score: number;
 }
 
 export interface ExamSubmitResponse {
@@ -101,5 +136,17 @@ export interface ExamSubmitResponse {
     totalQuestions: number;
     percentage: string;
     results: QuestionResult[];
+    // v3 fields; optional because older backends omit them.
+    attemptId?: number;
+    submittedAt?: string;
+    unanswered?: number;
+    showSolutions?: boolean;
+    sections?: SectionResult[];
 }
 
+/** GET /api/exam/{id}/my-result: a stored attempt plus the questions to review it. */
+export type MyExamResult = ExamSubmitResponse & {
+    questions: ExamQuestion[];
+    /** false for old attempts saved before answers were stored: no per-question review. */
+    answersAvailable: boolean;
+};

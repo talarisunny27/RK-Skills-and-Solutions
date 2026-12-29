@@ -1,6 +1,7 @@
 import { SignIn } from "@clerk/nextjs";
 import { GraduationCap, ChevronLeft } from "lucide-react";
 import Link from "next/link";
+import { authAppearance } from "@/app/lib/clerk-appearance";
 
 export default function SignInPage() {
     return (
@@ -42,25 +43,7 @@ export default function SignInPage() {
 
                         <SignIn
                             afterSignInUrl="/dashboard"
-                            appearance={{
-                                elements: {
-                                    rootBox: 'w-full max-w-none flex justify-center',
-                                    cardBox: 'w-full max-w-none',
-                                    card: 'shadow-none w-full max-w-none bg-transparent p-0 flex flex-col',
-                                    header: 'hidden',
-                                    main: 'w-full px-1',
-                                    socialButtonsBlockButton: 'border-gray-200 text-gray-700 hover:bg-gray-50',
-                                    formButtonPrimary: 'bg-[#cc5f6d] hover:bg-[#b04b58] shadow-md text-white rounded-full py-3 mt-2 font-semibold text-lg hover:shadow-lg transition-all w-full',
-                                    formFieldInput: 'rounded-full border-gray-200 py-3 px-5 w-full box-border',
-                                    footerAction: 'justify-center',
-                                    footer: 'bg-transparent border-0 pt-6',
-                                    dividerRow: 'my-6',
-                                    formFieldLabel: 'text-sm font-medium text-gray-700 ml-2 mb-1 block',
-                                    otpCodeField: 'flex justify-center w-full',
-                                    otpCodeFieldInputs: 'flex justify-center gap-3 w-full',
-                                    otpCodeFieldInput: 'w-12 h-12 text-center text-xl font-bold border border-gray-300 rounded-xl focus:border-[#cc5f6d] focus:ring-2 focus:ring-[#cc5f6d]/30'
-                                }
-                            }}
+                            appearance={authAppearance}
                         />
                     </div>
                 </div>

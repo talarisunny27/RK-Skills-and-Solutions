@@ -76,3 +76,59 @@ CREATE TABLE IF NOT EXISTS program_registrations (
     FOREIGN KEY (program_code, roll_number) REFERENCES program_students(program_code, roll_number) ON DELETE CASCADE
 );
 
+-- Exam hall sessions: a registered student "enters" the hall with roll number + name + a verified college
+-- email to see and start its exams, and can leave it again. One row per (program, portal account).
+CREATE TABLE IF NOT EXISTS program_hall_access (
+    program_code VARCHAR(30) NOT NULL,
+    user_id VARCHAR(255) NOT NULL,
+    roll_number VARCHAR(30) NOT NULL,
+    verified_email VARCHAR(255),
+    is_open BOOLEAN NOT NULL DEFAULT FALSE,
+    opened_at TIMESTAMP,
+    closed_at TIMESTAMP,
+    PRIMARY KEY (program_code, user_id),
+    FOREIGN KEY (program_code, roll_number) REFERENCES program_students(program_code, roll_number) ON DELETE CASCADE
+);
+
+-- People (by email) who may view a program's roster, registrations, results and download reports.
+CREATE TABLE IF NOT EXISTS program_coordinators (
+    program_code VARCHAR(30) NOT NULL REFERENCES exam_programs(code) ON DELETE CASCADE,
+    email VARCHAR(255) NOT NULL,
+    added_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (program_code, email)
+);
+
+-- Other spellings of a student's name seen in earlier roster imports (accepted when entering the hall).
+CREATE TABLE IF NOT EXISTS program_student_aliases (
+    program_code VARCHAR(30) NOT NULL,
+    roll_number VARCHAR(30) NOT NULL,
+    name VARCHAR(255) NOT NULL,
+    PRIMARY KEY (program_code, roll_number, name),
+    FOREIGN KEY (program_code, roll_number) REFERENCES program_students(program_code, roll_number) ON DELETE CASCADE
+);
+
+
+-- Per-exam rules (camera proctoring, fullscreen lockdown, per-question cooldown, solutions after submit).
+-- No row = defaults; see ExamSettings in the backend.
+CREATE TABLE IF NOT EXISTS assessment_settings (
+    assessment_id INTEGER PRIMARY KEY REFERENCES assessments(id) ON DELETE CASCADE,
+    camera_proctoring BOOLEAN NOT NULL DEFAULT TRUE,
+    fullscreen_lockdown BOOLEAN NOT NULL DEFAULT TRUE,
+    min_seconds_per_question INTEGER NOT NULL DEFAULT 5,
+    show_solutions BOOLEAN NOT NULL DEFAULT TRUE,
+    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Optional step-by-step solution per question (the upload sheet's "Solution" column).
+CREATE TABLE IF NOT EXISTS question_solutions (
+    question_id INTEGER PRIMARY KEY REFERENCES questions(id) ON DELETE CASCADE,
+    solution TEXT NOT NULL
+);
+
+-- What the student chose for each question of an attempt (NULL = unanswered). Powers the analysis report.
+CREATE TABLE IF NOT EXISTS attempt_answers (
+    attempt_id INTEGER NOT NULL REFERENCES user_attempts(id) ON DELETE CASCADE,
+    question_id INTEGER NOT NULL,
+    selected_answer CHAR(1),
+    PRIMARY KEY (attempt_id, question_id)
+);

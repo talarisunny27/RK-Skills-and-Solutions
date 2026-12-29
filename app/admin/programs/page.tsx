@@ -18,10 +18,14 @@ import {
     Calendar,
     RefreshCw,
     Search,
+    ShieldCheck,
+    Trash2,
+    BarChart2,
 } from "lucide-react";
 import {
     isValidProgramCode,
     ProgramAdmin,
+    ProgramCoordinator,
     ProgramRegistration,
     ProgramUpsertRequest,
     RosterImportResult,
@@ -703,6 +707,207 @@ function RegistrationsModal({ program, onClose }: { program: ProgramAdmin; onClo
 }
 
 /* ------------------------------------------------------------------ */
+/* Coordinators                                                        */
+/* ------------------------------------------------------------------ */
+
+const COORDINATOR_EMAIL_PATTERN = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
+
+function toCoordinatorList(data: unknown): ProgramCoordinator[] {
+    const list = Array.isArray(data) ? (data as ProgramCoordinator[]) : [];
+    return list.filter(c => typeof c?.email === "string").sort((a, b) => a.email.localeCompare(b.email));
+}
+
+function CoordinatorsModal({ program, onClose }: { program: ProgramAdmin; onClose: () => void }) {
+    const [coordinators, setCoordinators] = useState<ProgramCoordinator[]>([]);
+    const [loading, setLoading] = useState(true);
+    const [loadError, setLoadError] = useState<string | null>(null);
+    const [email, setEmail] = useState("");
+    const [emailError, setEmailError] = useState<string | null>(null);
+    const [actionError, setActionError] = useState<string | null>(null);
+    const [adding, setAdding] = useState(false);
+    const [removing, setRemoving] = useState<string | null>(null);
+    const [notice, setNotice] = useState<string | null>(null);
+
+    const baseUrl = `/api/admin/programs/${encodeURIComponent(program.code)}/coordinators`;
+
+    const load = useCallback(async () => {
+        setLoading(true);
+        setLoadError(null);
+        try {
+            const res = await fetch(baseUrl, { cache: "no-store" });
+            if (!res.ok) {
+                setLoadError(await readError(res, "Failed to load coordinators."));
+                return;
+            }
+            setCoordinators(toCoordinatorList(await res.json()));
+        } catch (err) {
+            console.error(err);
+            setLoadError("Network error. Please check your connection and try again.");
+        } finally {
+            setLoading(false);
+        }
+    }, [baseUrl]);
+
+    useEffect(() => {
+        load();
+    }, [load]);
+
+    const validateEmail = (value: string): string | null => {
+        const v = value.trim();
+        if (!v) return "Enter an email address.";
+        if (v.length > 255 || !COORDINATOR_EMAIL_PATTERN.test(v)) return "Enter a valid email address, e.g. tpo@college.ac.in.";
+        return null;
+    };
+
+    const handleAdd = async (e: React.FormEvent) => {
+        e.preventDefault();
+        setActionError(null);
+        setNotice(null);
+        const problem = validateEmail(email);
+        setEmailError(problem);
+        if (problem) return;
+
+        const normalized = email.trim().toLowerCase();
+        setAdding(true);
+        try {
+            const res = await fetch(baseUrl, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ email: normalized }),
+            });
+            if (!res.ok) {
+                setActionError(await readError(res, "Failed to add the coordinator."));
+                return;
+            }
+            setCoordinators(toCoordinatorList(await res.json()));
+            setEmail("");
+            setNotice(`${normalized} can now view this hall's reports after signing in with that verified email.`);
+        } catch (err) {
+            console.error(err);
+            setActionError("Network error. Please check your connection and try again.");
+        } finally {
+            setAdding(false);
+        }
+    };
+
+    const handleRemove = async (target: string) => {
+        if (!window.confirm(`Remove ${target}? They will no longer see this hall's reports.`)) return;
+        setActionError(null);
+        setNotice(null);
+        setRemoving(target);
+        try {
+            const res = await fetch(`${baseUrl}?email=${encodeURIComponent(target)}`, { method: "DELETE" });
+            if (!res.ok) {
+                setActionError(await readError(res, "Failed to remove the coordinator."));
+                return;
+            }
+            setCoordinators(toCoordinatorList(await res.json()));
+        } catch (err) {
+            console.error(err);
+            setActionError("Network error. Please check your connection and try again.");
+        } finally {
+            setRemoving(null);
+        }
+    };
+
+    const busy = adding || removing !== null;
+
+    return (
+        <Modal title="Coordinators" subtitle={`${program.code} · ${program.name}`} onClose={onClose} busy={busy}>
+            <div className="space-y-5">
+                <p className="text-sm text-gray-600">
+                    Coordinators (for example the college TPO) can view this hall&apos;s roster, registrations and results, and
+                    download Excel reports. They sign in to the portal with this email (it must be verified on their account)
+                    and open <strong>Hall Reports</strong>. They can&apos;t change anything.
+                </p>
+
+                <form onSubmit={handleAdd} noValidate className="space-y-1.5">
+                    <label htmlFor="coordinator-email" className="text-sm font-bold text-gray-700">Add coordinator email</label>
+                    <div className="flex flex-col sm:flex-row gap-2">
+                        <input
+                            id="coordinator-email"
+                            type="email"
+                            value={email}
+                            maxLength={255}
+                            onChange={e => {
+                                setEmail(e.target.value);
+                                if (emailError) setEmailError(validateEmail(e.target.value));
+                            }}
+                            aria-invalid={!!emailError}
+                            aria-describedby="coordinator-email-help"
+                            placeholder="tpo@college.ac.in"
+                            autoComplete="off"
+                            disabled={adding}
+                            className={`${inputClass} ${emailError ? "border-rose-300" : ""}`}
+                        />
+                        <button
+                            type="submit"
+                            disabled={busy}
+                            className="flex items-center justify-center gap-2 px-5 py-2.5 text-sm font-bold text-white bg-indigo-600 rounded-xl hover:bg-indigo-700 transition-all shadow-md shadow-indigo-200 disabled:opacity-60 whitespace-nowrap"
+                        >
+                            {adding ? <Loader2 className="w-4 h-4 animate-spin" /> : <Plus className="w-4 h-4" />}
+                            {adding ? "Adding..." : "Add"}
+                        </button>
+                    </div>
+                    <p id="coordinator-email-help" className={`text-xs ${emailError ? "text-rose-600" : "text-gray-400"}`}>
+                        {emailError || "Saved in lowercase. Adding an email that is already listed does nothing."}
+                    </p>
+                </form>
+
+                {actionError && <ErrorBanner message={actionError} />}
+                {notice && (
+                    <p role="status" className="flex items-start gap-2 p-3 rounded-xl bg-emerald-50 border border-emerald-100 text-sm text-emerald-700">
+                        <CircleCheck className="w-4 h-4 mt-0.5 flex-shrink-0" />
+                        {notice}
+                    </p>
+                )}
+
+                {loading ? (
+                    <div className="flex items-center justify-center h-24">
+                        <Loader2 className="w-6 h-6 text-indigo-600 animate-spin" />
+                    </div>
+                ) : loadError ? (
+                    <div className="space-y-3">
+                        <ErrorBanner message={loadError} />
+                        <button
+                            type="button"
+                            onClick={load}
+                            className="flex items-center gap-2 px-4 py-2 text-sm font-bold text-gray-600 bg-white border border-gray-200 rounded-xl hover:bg-gray-50 transition-all"
+                        >
+                            <RefreshCw className="w-4 h-4" />
+                            Try again
+                        </button>
+                    </div>
+                ) : coordinators.length === 0 ? (
+                    <p className="text-center py-6 text-sm text-gray-500">No coordinators yet.</p>
+                ) : (
+                    <ul className="divide-y divide-gray-100 border border-gray-100 rounded-2xl" aria-label="Coordinators">
+                        {coordinators.map(c => (
+                            <li key={c.email} className="flex items-center justify-between gap-3 px-4 py-3">
+                                <div className="min-w-0">
+                                    <p className="text-sm font-medium text-gray-900 truncate" title={c.email}>{c.email}</p>
+                                    <p className="text-xs text-gray-400">Added {formatDate(c.addedAt, true)}</p>
+                                </div>
+                                <button
+                                    type="button"
+                                    onClick={() => handleRemove(c.email)}
+                                    disabled={busy}
+                                    aria-label={`Remove coordinator ${c.email}`}
+                                    title="Remove"
+                                    className="p-2 text-gray-400 hover:text-rose-600 hover:bg-rose-50 rounded-xl transition-all disabled:opacity-50"
+                                >
+                                    {removing === c.email ? <Loader2 className="w-4 h-4 animate-spin" /> : <Trash2 className="w-4 h-4" />}
+                                </button>
+                            </li>
+                        ))}
+                    </ul>
+                )}
+            </div>
+        </Modal>
+    );
+}
+
+/* ------------------------------------------------------------------ */
 /* Page                                                                */
 /* ------------------------------------------------------------------ */
 
@@ -710,6 +915,7 @@ type ModalState =
     | { kind: "form"; program: ProgramAdmin | null }
     | { kind: "roster"; program: ProgramAdmin }
     | { kind: "registrations"; program: ProgramAdmin }
+    | { kind: "coordinators"; program: ProgramAdmin }
     | null;
 
 export default function AdminPrograms() {
@@ -921,6 +1127,21 @@ export default function AdminPrograms() {
                                     <Users className="w-3.5 h-3.5" />
                                     Registrations
                                 </button>
+                                <button
+                                    type="button"
+                                    onClick={() => setModal({ kind: "coordinators", program: p })}
+                                    className="flex items-center gap-1.5 px-3 py-2 text-xs font-bold text-gray-600 bg-gray-50 hover:bg-indigo-50 hover:text-indigo-600 rounded-lg transition-all"
+                                >
+                                    <ShieldCheck className="w-3.5 h-3.5" />
+                                    Coordinators
+                                </button>
+                                <Link
+                                    href={`/coordinator/${encodeURIComponent(p.code)}`}
+                                    className="flex items-center gap-1.5 px-3 py-2 text-xs font-bold text-indigo-600 bg-indigo-50 hover:bg-indigo-100 rounded-lg transition-all"
+                                >
+                                    <BarChart2 className="w-3.5 h-3.5" />
+                                    Open reports
+                                </Link>
                             </div>
                         </div>
                     ))}
@@ -955,6 +1176,9 @@ export default function AdminPrograms() {
             )}
             {modal?.kind === "registrations" && (
                 <RegistrationsModal program={modal.program} onClose={closeModal} />
+            )}
+            {modal?.kind === "coordinators" && (
+                <CoordinatorsModal program={modal.program} onClose={closeModal} />
             )}
         </div>
     );

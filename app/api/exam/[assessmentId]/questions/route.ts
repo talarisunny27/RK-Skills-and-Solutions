@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { auth } from "@clerk/nextjs/server";
-import { backendUrl, readResponsePreview } from "@/app/lib/server-api";
+import { backendUrl, internalHeaders, readResponsePreview } from "@/app/lib/server-api";
 
 const ID_PATTERN = /^\d+$/;
 const GENERIC_ERROR = "Failed to load questions. Please try again.";
@@ -25,7 +25,7 @@ export async function GET(
                 `/api/v1/exam/${encodeURIComponent(assessmentId)}/questions` +
                 `?college=${encodeURIComponent(college)}&userId=${encodeURIComponent(userId)}`
             ),
-            { cache: "no-store" }
+            { cache: "no-store", headers: internalHeaders() }
         );
 
         if (response.ok) return NextResponse.json(await response.json());
@@ -33,12 +33,16 @@ export async function GET(
         // Pass 4xx (e.g. 403 "You need to register for ... before taking this exam.") through to the client.
         if (response.status < 500) {
             const text = await response.text().catch(() => "");
-            let message = response.status === 404 ? "Exam not found." : "You don't have access to this exam.";
+            const out: { error: string; code?: string } = {
+                error: response.status === 404 ? "Exam not found." : "You don't have access to this exam.",
+            };
             try {
                 const parsed = JSON.parse(text);
-                if (typeof parsed?.error === "string" && parsed.error) message = parsed.error;
+                if (typeof parsed?.error === "string" && parsed.error) out.error = parsed.error;
+                // e.g. HALL_LOCKED, ALREADY_SUBMITTED — the exam page reacts to these
+                if (typeof parsed?.code === "string" && /^[A-Z_]{1,40}$/.test(parsed.code)) out.code = parsed.code;
             } catch { /* non-JSON body */ }
-            return NextResponse.json({ error: message }, { status: response.status });
+            return NextResponse.json(out, { status: response.status });
         }
 
         console.error(`[api/exam/questions] backend returned ${response.status}:`, await readResponsePreview(response));
