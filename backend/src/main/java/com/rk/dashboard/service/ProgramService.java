@@ -37,7 +37,10 @@ import org.springframework.stereotype.Service;
 import org.springframework.web.multipart.MultipartFile;
 
 import java.io.InputStream;
+import java.time.LocalDate;
 import java.time.OffsetDateTime;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashSet;
@@ -77,6 +80,7 @@ public class ProgramService {
     static final String INVALID_EMAIL_MESSAGE = "Enter a valid email address.";
     static final String EXAM_NOT_IN_PROGRAM = "Exam not found in this program.";
     static final String NO_REGISTRATION_FOR_ROLL = "No registration found for this roll number.";
+    static final DateTimeFormatter EXAM_OPENS_FORMAT = DateTimeFormatter.ofPattern("d MMM yyyy", Locale.ENGLISH);
 
     static final Pattern EMAIL_PATTERN = Pattern.compile("^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$");
     /** At most this many emails are looked up per coordinator request. */
@@ -250,7 +254,10 @@ public class ProgramService {
             ExamRepository.checkCollegeAccess(e.college(), college);
         } else {
             if (!programRepository.isHallOpen(programCode, userId)) throw hallLocked();
-            if (questions && examRepository.hasAttempt(userId, assessmentId)) throw alreadySubmitted();
+            boolean attempted = examRepository.hasAttempt(userId, assessmentId);
+            if (questions && attempted) throw alreadySubmitted();
+            // Someone who already submitted may still open the exam info (their result flow); others wait for the date.
+            if (!attempted) assertExamDateReached(programCode, assessmentId);
         }
         ExamSettingsDTO settings = ExamResults.effectiveSettings(
                 examRepository.findSettings(assessmentId).orElse(null), programCode != null);
@@ -263,15 +270,47 @@ public class ProgramService {
     }
 
     /**
-     * Access check for submitting: program exams require a registration (NOT an open hall) and allow one
-     * attempt; non-program submissions are unchanged. Returns the program code, or null for non-program exams.
+     * Access check for submitting: program exams require a registration (NOT an open hall), allow one
+     * attempt and can't be submitted before their date; non-program submissions are unchanged.
+     * Returns the program code, or null for non-program exams.
      */
     public String assertCanSubmit(int assessmentId, String userId) {
         Optional<ExamBasics> exam = examRepository.findExamBasics(assessmentId);
         if (exam.isEmpty()) return null;
         String programCode = assertProgramGate(exam.get().college(), userId);
-        if (programCode != null && examRepository.hasAttempt(userId, assessmentId)) throw alreadySubmitted();
+        if (programCode != null) {
+            if (examRepository.hasAttempt(userId, assessmentId)) throw alreadySubmitted();
+            assertExamDateReached(programCode, assessmentId);
+        }
         return programCode;
+    }
+
+    /**
+     * A program exam opens on its date (India time): before that day there is no info, questions or submit, so
+     * moving an exam's date forward closes it everywhere, not only on the hall card (which shows "Upcoming").
+     * A blank date, or one not written as yyyy-MM-dd, doesn't gate.
+     */
+    void assertExamDateReached(String programCode, int assessmentId) {
+        LocalDate opens = programRepository.findProgramExam(programCode, assessmentId)
+                .map(ExamRow::date)
+                .map(ProgramService::parseExamDate)
+                .orElse(null);
+        if (opens != null && opens.isAfter(LocalDate.now(ProgramReports.REPORT_ZONE))) throw examNotOpen(opens);
+    }
+
+    /** The exam date as a day, or null when blank or not yyyy-MM-dd. */
+    static LocalDate parseExamDate(String date) {
+        if (isBlank(date)) return null;
+        try {
+            return LocalDate.parse(date.trim());
+        } catch (DateTimeParseException e) {
+            return null;
+        }
+    }
+
+    static ProgramException examNotOpen(LocalDate opens) {
+        return new ProgramException(403, "This exam opens on " + opens.format(EXAM_OPENS_FORMAT) + ".",
+                ProgramException.EXAM_NOT_OPEN);
     }
 
     /** If the exam belongs to a program (active or not), requires a registration. Returns the program code or null. */

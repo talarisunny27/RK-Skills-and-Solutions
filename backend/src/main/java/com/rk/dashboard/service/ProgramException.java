@@ -13,6 +13,7 @@ public class ProgramException extends RuntimeException {
     public static final String NO_EMAIL_ON_RECORD = "NO_EMAIL_ON_RECORD";
     public static final String HALL_LOCKED = "HALL_LOCKED";
     public static final String ALREADY_SUBMITTED = "ALREADY_SUBMITTED";
+    public static final String EXAM_NOT_OPEN = "EXAM_NOT_OPEN";
 
     private final int status;
     private final String code;
