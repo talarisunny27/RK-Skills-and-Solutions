@@ -115,7 +115,7 @@ export default function ExamPage() {
     const [violations, setViolations] = useState(0);
     const [violationMessage, setViolationMessage] = useState<string | null>(null);
     const [fullscreenExitCountdown, setFullscreenExitCountdown] = useState<number | null>(null);
-    const FULLSCREEN_GRACE_SECONDS = 5;
+    const FULLSCREEN_GRACE_SECONDS = 10;
     const [navBlockedMessage, setNavBlockedMessage] = useState<string | null>(null);
     const [sessionEnded, setSessionEnded] = useState(false);
 
